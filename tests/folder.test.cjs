@@ -112,3 +112,54 @@ test('the folder tool exists only while a folder is bound, and stays inside it',
   assert.match(systemPrompt('coco 1', 'work'), /bound a local folder, "work"/);
   assert.match(systemPrompt('coco 1'), /no files/);
 });
+
+test('simultaneous creates have a single owner; edits do not overwrite a replacement', async t => {
+  const { folder, root } = await setup(t);
+  const second = await WorkspaceFolder.open(root);
+  const jobs = await Promise.allSettled([folder.write('new.txt', 'first'), second.write('new.txt', 'second')]);
+  assert.equal(jobs.filter(job => job.status === 'fulfilled').length, 1);
+  assert.match(jobs.find(job => job.status === 'rejected').reason.message, /只读/);
+  const owner = jobs[0].status === 'fulfilled' ? folder : second;
+  const file = path.join(root, 'new.txt');
+  await owner.write('new.txt', '短');
+  assert.equal(await fs.readFile(file, 'utf8'), '短');
+  await fs.rename(file, path.join(root, 'old.txt'));
+  await fs.writeFile(file, 'user replacement', 'utf8');
+  await assert.rejects(owner.write('new.txt', 'updated'), /只读/);
+  assert.equal(await fs.readFile(file, 'utf8'), 'user replacement');
+});
+
+test('folder operations support cancellation and filter candidates before limiting', async t => {
+  const { folder, root } = await setup(t);
+  const accepted = await folder.find('', 1, undefined, name => name.endsWith('.docx'));
+  assert.deepEqual(accepted.map(f => f.path), ['report.docx']);
+  const signal = AbortSignal.abort();
+  await assert.rejects(folder.write('cancel.txt', 'never', signal), { name: 'AbortError' });
+  await assert.rejects(fs.stat(path.join(root, 'cancel.txt')), { code: 'ENOENT' });
+  await assert.rejects(folder.list('.', signal), { name: 'AbortError' });
+  await assert.rejects(folder.find('', 200, signal), { name: 'AbortError' });
+  await assert.rejects(folder.read('任务.md', 0, signal), { name: 'AbortError' });
+  await assert.rejects(folder.summary(40, signal), { name: 'AbortError' });
+});
+
+test('one clone cannot overwrite files created by its sibling', async t => {
+  const { folder, root } = await setup(t);
+  await folder.write('report.md', 'one', undefined, 'first');
+  await assert.rejects(folder.write('report.md', 'two', undefined, 'second'), /只读/);
+  await folder.write('report.md', 'update', undefined, 'first');
+  assert.equal(await fs.readFile(path.join(root, 'report.md'), 'utf8'), 'update');
+  await fs.unlink(path.join(root, 'report.md'));
+  assert.equal((await folder.write('report.md', 'new', undefined, 'second')).created, true);
+});
+
+test('large folder summaries bound their work and avoid traversing junctions', async t => {
+  const { folder, root } = await setup(t);
+  const large = path.join(root, 'large');
+  await fs.mkdir(large);
+  await Promise.all(Array.from({ length: 310 }, (_, n) => fs.mkdir(path.join(large, 'd' + n))));
+  const listing = await folder.list('large');
+  assert.equal(listing.truncated, true);
+  assert.equal(listing.entries.length, 300);
+  assert.match(await (await WorkspaceFolder.open(large)).summary(5), /300\+ entries.*…/);
+  await assert.rejects(folder.write('link/new-dir/any.txt', 'x'), /超出/);
+});

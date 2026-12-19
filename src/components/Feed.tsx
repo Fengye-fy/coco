@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { AppWindow, Check, Circle, CircleAlert, CircleHelp, Copy, Eye, FileText, FolderOpen, Globe, Keyboard, LayoutGrid, ListChecks, LoaderCircle, MousePointer2, MoveVertical, Timer, Wifi } from 'lucide-react';
 import { isLive } from '../api';
+import { elapsed } from '../session';
 import type { Task, TaskEvent } from '../types';
 
 function stepIcon(title: string) {
@@ -10,7 +11,7 @@ function stepIcon(title: string) {
   if (/点击|双击|右键|拖动|移动/.test(title)) return MousePointer2;
   if (/输入|按键|填写/.test(title)) return Keyboard;
   if (/滚动/.test(title)) return MoveVertical;
-  if (/观察|读取/.test(title)) return Eye;
+  if (/观察|读取|提取文字|OCR|查看图片/.test(title)) return Eye;
   if (/网页|前往|后退|前进|刷新/.test(title)) return Globe;
   if (/应用/.test(title)) return AppWindow;
   if (/等待/.test(title)) return Timer;
@@ -21,7 +22,7 @@ function Step({ event }: { event: TaskEvent }) {
   const [open, setOpen] = useState(false);
   const Icon = stepIcon(event.title);
   return <div className="step-wrap">
-    <button className="step" onClick={() => setOpen(!open)} title="查看参数"><Icon size={13} /><span>{event.title}</span></button>
+    <button className="step" disabled={!event.detail} onClick={() => setOpen(!open)} title={event.detail ? '查看参数' : event.title}><Icon size={13} /><span>{event.title}</span></button>
     {open && <pre className="step-detail">{event.detail}</pre>}
   </div>;
 }
@@ -30,21 +31,23 @@ function Final({ text, onCopy }: { text: string; onCopy?(text: string): void }) 
   return <div className="say final">{text}{onCopy && <button className="copy" title="复制" onClick={() => onCopy(text)}><Copy size={13} /></button>}</div>;
 }
 
-function EventView({ event, onCopy }: { event: TaskEvent; onCopy?(text: string): void }) {
+const EventView = memo(function EventView({ event, onCopy }: { event: TaskEvent; onCopy?(text: string): void }) {
+  if (!event.detail && ['question', 'user', 'message', 'connection', 'waiting'].includes(event.kind)) return null;
   switch (event.kind) {
     case 'message': return <p className="say">{event.detail}</p>;
-    case 'success': return <Final text={event.detail} onCopy={onCopy} />;
+    case 'success': return null;
     case 'question': return <div className="ask"><CircleHelp size={15} /><span>{event.detail}</span></div>;
     case 'user': return <div className="bubble small">{event.detail}</div>;
     case 'tool': return <Step event={event} />;
-    case 'observation': return event.image ? <img className="shot" src={event.image} alt="coco 看到的画面" /> : null;
+    case 'observation': return event.image ? <img className="shot" loading="lazy" decoding="async" src={event.image} alt="coco 看到的画面" />
+      : event.title === '本地 OCR' || event.title === '网页文字' ? <div className="sys">{event.title} · 仅发送文字</div> : null;
     case 'error': return <div className="step error"><CircleAlert size={13} /><span>{event.title}{event.detail && event.detail !== event.title ? `：${event.detail}` : ''}</span></div>;
     case 'system': return event.title === '开始' ? null : <div className="sys">{event.title}</div>;
     case 'connection': return <div className="step"><Wifi size={13} /><span>{event.detail}</span></div>;
     case 'waiting': return <div className="step"><Timer size={13} /><span>{event.detail}</span></div>;
     default: return null;
   }
-}
+});
 
 function Plan({ task }: { task: Task }) {
   if (!task.plan?.length) return null;
@@ -53,9 +56,10 @@ function Plan({ task }: { task: Task }) {
     <div className="plan-head"><ListChecks size={15} /><strong>任务计划</strong><span>{completed} / {task.plan.length}</span></div>
     <div className="plan-progress" role="progressbar" aria-label="计划完成进度" aria-valuemin={0} aria-valuemax={task.plan.length} aria-valuenow={completed}><i style={{ width: `${completed / task.plan.length * 100}%` }} /></div>
     <ol>{task.plan.map((step, index) => {
-      const current = step.status === 'in_progress';
+      const current = step.status === 'in_progress' && isLive(task);
       const Icon = step.status === 'completed' ? Check : current ? LoaderCircle : Circle;
-      return <li key={index} className={step.status} aria-current={current ? 'step' : undefined}><Icon size={13} className={current && task.status === 'running' ? 'spin' : ''} /><span>{step.title}</span><small>{step.status === 'completed' ? '已完成' : current ? '进行中' : '待进行'}</small></li>;
+      const label = step.status === 'completed' ? '已完成' : !isLive(task) ? '未确认' : current ? '进行中' : '待进行';
+      return <li key={index} className={current ? 'in_progress' : step.status === 'completed' ? 'completed' : 'pending'} aria-current={current ? 'step' : undefined}><Icon size={13} className={current && task.status === 'running' ? 'spin' : ''} /><span>{step.title}</span><small>{label}</small></li>;
     })}</ol>
     {task.planNote && <p>{task.planNote}</p>}
   </section>;
@@ -83,15 +87,37 @@ function Activity({ task }: { task: Task }) {
   </div>;
 }
 
-export function TaskView({ task, onCopy }: { task: Task; onCopy?(text: string): void }) {
+function Usage({ task }: { task: Task }) {
+  const stats = task.usage;
+  if (!stats) return null;
+  const count = (stats.inputTokens || 0) + (stats.outputTokens || 0);
+  return <details className="task-usage">
+    <summary>
+      {count ? count.toLocaleString('zh-CN') + ' Token' : '用量未返回'} · {stats.textReads || 0} 次文字提取 · {stats.screenshots || 0} 张截图 · {elapsed(stats.elapsedMs)}
+      {stats.estimatedCost != null && ' · 约 $' + stats.estimatedCost.toFixed(5)}
+    </summary>
+    <div>{task.model} · {task.steps || 0} 轮 · {task.toolCalls || 0} 次工具调用</div>
+    <div>输入 {stats.inputTokens || 0} Token · 输出 {stats.outputTokens || 0} Token</div>
+    <div>{stats.estimatedCost == null ? '可在设置里填写单价来估算费用。' : '按已填单价和服务返回的用量估算，实际费用以账单为准。'}</div>
+  </details>;
+}
+
+const EVENT_PAGE = 60;
+export const TaskView = memo(function TaskView({ task, onCopy }: { task: Task; onCopy?(text: string): void }) {
+  const [count, setCount] = useState(EVENT_PAGE);
   const live = isLive(task);
   const last = task.events.at(-1);
+  const events = task.events.slice(-count);
+  const result = task.result || events.find(event => event.kind === 'success')?.detail;
   return <div className="turn">
     <div className="bubble">{task.prompt}</div>
     <Plan task={task} />
-    {task.events.map(event => <EventView key={event.id} event={event} onCopy={onCopy} />)}
+    {task.events.length > count && <button className="show-more" onClick={() => setCount(n => n + EVENT_PAGE)}>显示更早的步骤</button>}
+    {events.map(event => <EventView key={event.id} event={event} onCopy={onCopy} />)}
+    {result && <Final text={result} onCopy={onCopy} />}
     {live && <Activity task={task} />}
     {live && !task.activity && (last?.kind === 'thinking' || last?.kind === 'tool') && <div className="thinking" aria-label="coco 正在工作"><i /><i /><i /></div>}
-    {task.status === 'interrupted' && <div className="sys">{task.error || '已中断'}</div>}
+    {task.error && !events.some(event => event.kind === 'error' && event.detail === task.error) && <div className="sys">{task.error}</div>}
+    <Usage task={task} />
   </div>;
-}
+});

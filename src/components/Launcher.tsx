@@ -37,8 +37,12 @@ export function Launcher({ wsId, folder, onOpen, error }: { wsId: string; folder
   useEffect(() => { if (!folder && mode === 'file') setMode('web'); }, [folder, mode]);
   useEffect(() => {
     if (mode !== 'file' || !folder) return;
-    const timer = setTimeout(() => unwrap(api().folderFiles(wsId, query.trim())).then(setFiles).catch(e => setProblem((e as Error).message)), 150);
-    return () => clearTimeout(timer);
+    let active = true;
+    setFiles(null); setProblem('');
+    const timer = setTimeout(() => unwrap(api().folderFiles(wsId, query.trim()))
+      .then(rows => { if (active) setFiles(rows); })
+      .catch(e => { if (active) setProblem((e as Error).message); }), 150);
+    return () => { active = false; clearTimeout(timer); };
   }, [mode, folder, query, wsId]);
 
   function refreshWindows() {
@@ -68,7 +72,7 @@ export function Launcher({ wsId, folder, onOpen, error }: { wsId: string; folder
           placeholder={mode === 'web' ? '输入网址或搜索词，回车打开' : mode === 'window' ? '筛选已打开的窗口' : mode === 'file' ? '搜索文件夹里的文件' : '搜索应用'}
           aria-label={mode === 'web' ? '网址' : '搜索'}
           onKeyDown={e => {
-            if (e.key !== 'Enter' || !q) return;
+            if (e.key !== 'Enter' || !q || busy || loading || e.nativeEvent.isComposing) return;
             if (mode === 'web') void open({ kind: 'web', url: query.trim() });
             else if (list.length === 1 || (list[0] && mode !== 'window')) {
               const first = list[0];
@@ -79,7 +83,7 @@ export function Launcher({ wsId, folder, onOpen, error }: { wsId: string; folder
       </label>
       {mode === 'web' && <div className="sites">{SITES.map(site => <button key={site.url} className="site" onClick={() => open({ kind: 'web', url: site.url })}><span className="avatar">{site.name[0]}</span>{site.name}</button>)}</div>}
       {problem && <div className="banner error"><CircleAlert size={14} /><span>{problem}</span></div>}
-      {loading && <div className="launcher-note"><LoaderCircle size={15} className="spin" />{mode === 'window' ? '正在读取窗口…' : '正在读取开始菜单里的应用…'}</div>}
+      {loading && <div className="launcher-note"><LoaderCircle size={15} className="spin" />{mode === 'window' ? '正在读取窗口…' : mode === 'file' ? '正在查找文件…' : '正在读取开始菜单里的应用…'}</div>}
       {mode !== 'web' && !loading && !problem && <div className="list">
         {list.map(item => 'hwnd' in item
           ? <button key={item.hwnd} className="row" disabled={busy} onClick={() => open({ kind: 'window', hwnd: item.hwnd })}><span className="avatar">{item.process[0]?.toUpperCase() || '·'}</span><span className="row-text"><span>{item.title}</span><small>{item.process}</small></span></button>

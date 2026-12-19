@@ -1,3 +1,4 @@
+import { waitForTile } from './tile-ready.mjs';
 // A workspace bound to a local folder: coco reads the task file, opens a page from the folder into a tile,
 // operates it, writes a result file, and is refused anything outside the folder or that could run code.
 import { _electron as electron } from 'playwright-core';
@@ -8,6 +9,7 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 
 const root = process.cwd();
+await fs.mkdir(path.join(root, 'artifacts'), { recursive: true });
 const base = await fs.mkdtemp(path.join(root, 'artifacts', 'folder-'));
 const work = path.join(base, '资料');
 await fs.mkdir(work);
@@ -27,6 +29,7 @@ let script = [
   ['folder', { action: 'list', path: '.' }],
   ['folder', { action: 'read', path: '任务.md' }],
   ['folder', { action: 'open', path: 'report.html' }],
+  ['look', { tile: 'A', mode: 'image' }],
   ['act', { tile: 'A', action: 'click', x: 500, y: 200, wait_after: 0.5 }],
   ['web', { tile: 'A', action: 'read' }],
   ['folder', { action: 'write', path: '结果.md', content: '已确认' }],
@@ -97,7 +100,7 @@ try {
   const launcher = page.locator('.tile').nth(1);
   await launcher.getByRole('tab', { name: '文件' }).click();
   await launcher.locator('.row', { hasText: 'notes.txt' }).click();
-  await page.waitForFunction(async id => (await window.coco.bootstrap()).data.workspaces.find(w => w.id === id).tiles.some(t => t.url.endsWith('notes.txt') && t.status === 'ready'), wsId, { timeout: 15000 });
+  await waitForTile(page, wsId, tile => tile.url.endsWith('notes.txt'));
   const notes = await app.evaluate(async ({ webContents }) => webContents.getAllWebContents().find(item => item.getURL().endsWith('notes.txt')).executeJavaScript('document.body.innerText'));
   assert.equal(notes.trim(), '第二个拼贴里的笔记');
   assert.equal(await launcher.locator('.row', { hasText: 'tool.bat' }).count(), 0);

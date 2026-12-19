@@ -6,7 +6,15 @@ const SCRIPT = path.join(__dirname, 'native', 'host.ps1').replace('app.asar' + p
 
 // A long-lived PowerShell process with the Win32 helper compiled once; requests are answered in order, one line each.
 class NativeHost {
-  constructor(name = 'native') { this.name = name; this.child = null; this.ready = null; this.pending = new Map(); this.seq = 0; }
+  constructor(name = 'native') {
+    this.name = name;
+    this.child = null;
+    this.ready = null;
+    this.pending = new Map();
+    this.seq = 0;
+    this.tail = Promise.resolve();
+    this.closed = false;
+  }
   start() {
     if (this.ready) return this.ready;
     if (process.platform !== 'win32') return Promise.reject(new Error('窗口服务仅支持 Windows。'));
@@ -26,28 +34,49 @@ class NativeHost {
         clearTimeout(job.timer);
         if (message.ok) job.resolve(message.data); else job.reject(new Error(message.error || 'Windows 操作失败。'));
       });
+      child.stdin.on('error', () => { if (this.child === child) child.kill(); });
       child.once('error', error => { clearTimeout(timer); reject(error); });
       child.once('exit', () => {
         clearTimeout(timer);
         if (this.child === child) { this.child = null; this.ready = null; }
         if (!started) reject(new Error(`Windows 窗口服务无法启动：${stderr.trim().split('\n').pop() || '未知错误'}`));
-        for (const job of this.pending.values()) { clearTimeout(job.timer); job.reject(new Error('Windows 窗口服务已退出。')); }
-        this.pending.clear();
+        for (const [id, job] of this.pending) {
+          if (job.child !== child) continue;
+          clearTimeout(job.timer);
+          job.reject(new Error('Windows 窗口服务已退出。'));
+          this.pending.delete(id);
+        }
       });
     });
     this.ready.catch(() => { this.ready = null; });
     return this.ready;
   }
-  async call(action, args = {}, timeout = 15000) {
+  // Keep waiting actions in JS until the host is idle. Its stdin cannot retract a queued click.
+  call(action, args = {}, timeout = 15000, signal) {
+    const run = this.tail.then(() => this.dispatch(action, args, timeout, signal));
+    this.tail = run.catch(() => {});
+    return run;
+  }
+  async dispatch(action, args, timeout, signal) {
+    if (this.closed || signal?.aborted) throw new Error('任务已停止。');
     await this.start();
+    if (this.closed || signal?.aborted || !this.child) throw new Error('任务已停止。');
     const id = ++this.seq;
+    const child = this.child;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('Windows 窗口服务响应超时。')); }, timeout);
-      this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(Buffer.from(JSON.stringify({ ...args, id, action })).toString('base64') + '\n');
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        // A stalled capture must not leave subsequent input waiting in the host pipe.
+        // Never kill the layout host here; it owns the original desktop window placements.
+        if (this.name === 'io' && this.child === child) { this.child = null; this.ready = null; child.kill(); }
+        reject(new Error(`Windows 窗口服务响应超时（${this.name}/${action}）。`));
+      }, timeout);
+      this.pending.set(id, { child, resolve, reject, timer });
+      child.stdin.write(Buffer.from(JSON.stringify({ ...args, id, action })).toString('base64') + '\n');
     });
   }
   close() {
+    this.closed = true;
     const child = this.child;
     if (!child) return;
     this.child = null;

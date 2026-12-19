@@ -94,7 +94,7 @@ public static class CocoNative {
     const long WS_EX_TOOLWINDOW = 0x80L, WS_EX_APPWINDOW = 0x40000L;
     const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20, SWP_SHOWWINDOW = 0x40, SWP_NOOWNERZORDER = 0x200;
 
-    class Managed { public long style, exStyle, owner; public PLACEMENT placement; public bool hasTarget, clipped; public int tx, ty, tw, th; public RECT applied; }
+    class Managed { public long style, exStyle, owner; public PLACEMENT placement; public bool hasTarget, clipped; public int pid, tx, ty, tw, th; public RECT applied; }
     static readonly Dictionary<long, Managed> managed = new Dictionary<long, Managed>();
     static readonly Dictionary<int, string> names = new Dictionary<int, string>();
     static readonly HashSet<string> shellClasses = new HashSet<string> { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd" };
@@ -121,6 +121,7 @@ public static class CocoNative {
     }
 
     public static List<CocoWindow> Windows(int excludePid) {
+        names.Clear(); // PIDs are reused, so process names are cached only for a single enumeration.
         var list = new List<CocoWindow>();
         EnumWindows(delegate (IntPtr handle, IntPtr parameter) {
             try {
@@ -151,10 +152,14 @@ public static class CocoNative {
     }
 
     // Owned by coco: follows its z-order and minimizes with it. Ordinary apps are borderless.
+    public static void CheckProcess(long id, int pid) {
+        if (pid > 0 && Pid(Handle(id)) != pid) throw new Exception("目标窗口已经更换。");
+    }
     public static void Attach(long id, long owner) {
         IntPtr handle = Handle(id);
         if (!managed.ContainsKey(id)) {
             var saved = new Managed { style = GetWindowLongPtr(handle, GWL_STYLE).ToInt64(), exStyle = GetWindowLongPtr(handle, GWL_EXSTYLE).ToInt64(), owner = GetWindowLongPtr(handle, GWLP_HWNDPARENT).ToInt64() };
+            saved.pid = Pid(handle);
             saved.placement.length = Marshal.SizeOf(typeof(PLACEMENT));
             GetWindowPlacement(handle, ref saved.placement);
             managed[id] = saved;
@@ -175,7 +180,7 @@ public static class CocoNative {
         if (!managed.TryGetValue(id, out saved)) return;
         managed.Remove(id);
         IntPtr handle = new IntPtr(id);
-        if (!IsWindow(handle)) return;
+        if (!IsWindow(handle) || saved.pid != Pid(handle)) return;
         SetWindowRgn(handle, IntPtr.Zero, true);
         SetWindowLongPtr(handle, GWLP_HWNDPARENT, new IntPtr(saved.owner));
         SetWindowLongPtr(handle, GWL_STYLE, new IntPtr(saved.style & ~WS_STATE));
@@ -197,6 +202,7 @@ public static class CocoNative {
         result.title = Text(handle);
         Managed m;
         if (!managed.TryGetValue(id, out m)) return result;
+        if (m.pid != Pid(handle)) { managed.Remove(id); result.alive = false; return result; }
         if (!show) { if (IsWindowVisible(handle)) ShowWindow(handle, 0); return result; }
         if (IsIconic(handle)) ShowWindow(handle, 4);
         else if (IsZoomed(handle)) ShowWindow(handle, 9);
@@ -225,8 +231,11 @@ public static class CocoNative {
 
     public static void Close(long id) {
         IntPtr handle = new IntPtr(id);
-        managed.Remove(id);
-        if (IsWindow(handle)) PostMessage(handle, 0x0010, IntPtr.Zero, IntPtr.Zero);
+        Managed saved;
+        if (!managed.TryGetValue(id, out saved)) return;
+        // A cancelled save dialog must leave a normal standalone window on the desktop.
+        Release(id);
+        if (IsWindow(handle) && saved.pid == Pid(handle)) PostMessage(handle, 0x0010, IntPtr.Zero, IntPtr.Zero);
     }
 
     // The part of the window the user can see inside its tile; all coordinates the agent uses are relative to it.
@@ -257,7 +266,7 @@ public static class CocoNative {
         IntPtr at = WindowFromPoint(new POINT { X = x, Y = y });
         if (at == IntPtr.Zero) return false;
         IntPtr root = GetAncestor(at, 2);
-        return root == handle || Pid(root) == Pid(handle);
+        return root == handle;
     }
 
     static void RequireVisible(IntPtr handle) {
@@ -273,12 +282,22 @@ public static class CocoNative {
         return p;
     }
 
-    public static CocoShot Capture(long id, int max, string path) {
+    public static CocoShot Capture(long id, int max, string path, double x, double y, double width, double height) {
         IntPtr handle = Handle(id);
         RequireVisible(handle);
         RECT r; GetWindowRect(handle, out r);
         RECT a = Area(handle);
         int w = r.Right - r.Left, h = r.Bottom - r.Top, aw = a.Right - a.Left, ah = a.Bottom - a.Top;
+        if (width > 0 && height > 0) {
+            if (x < 0 || y < 0 || x + width > 1000 || y + height > 1000) throw new Exception("截图区域无效。");
+            int left = a.Left, top = a.Top;
+            a.Left += (int)Math.Floor(aw * x / 1000);
+            a.Top += (int)Math.Floor(ah * y / 1000);
+            a.Right = Math.Min(a.Right, left + (int)Math.Ceiling(aw * (x + width) / 1000));
+            a.Bottom = Math.Min(a.Bottom, top + (int)Math.Ceiling(ah * (y + height) / 1000));
+            aw = a.Right - a.Left;
+            ah = a.Bottom - a.Top;
+        }
         if (aw <= 0 || ah <= 0) throw new Exception("窗口尺寸无效。");
         double scale = Math.Min(1.0, (double)max / Math.Max(aw, ah));
         int ow = Math.Max(1, (int)Math.Round(aw * scale)), oh = Math.Max(1, (int)Math.Round(ah * scale));
@@ -300,9 +319,10 @@ public static class CocoNative {
                 }
             }
             var codec = Array.Find(ImageCodecInfo.GetImageEncoders(), c => c.MimeType == "image/jpeg");
-            var parameters = new EncoderParameters(1);
-            parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
-            output.Save(path, codec, parameters);
+            using (var parameters = new EncoderParameters(1)) {
+                parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
+                output.Save(path, codec, parameters);
+            }
         }
         return new CocoShot { path = path, width = ow, height = oh };
     }
@@ -380,11 +400,14 @@ public static class CocoNative {
         mouse_event(0x0800, 0, 0, amount, UIntPtr.Zero);
     }
 
-    public static void Type(long id, string text) {
-        RequireFocus(id);
+    public static void Type(long id, string text, bool continuation) {
+        if (!continuation) RequireFocus(id);
+        IntPtr handle = Handle(id);
         var inputs = new List<INPUT>();
         // Paced per character: rich text controls drop or repeat VK_PACKET input that arrives in one burst.
         foreach (char ch in text) {
+            RequireVisible(handle);
+            if (!Foreground(handle)) throw new Exception("输入焦点已改变，已停止继续输入。");
             if (ch == '\r') continue;
             if (ch == '\n' || ch == '\t') { Press(ch == '\n' ? "ENTER" : "TAB"); Thread.Sleep(40); continue; }
             inputs.Clear();
@@ -454,6 +477,7 @@ public static class CocoNative {
 [CocoNative]::Init()
 
 function Invoke-Request($request) {
+    if ($request.pid) { [CocoNative]::CheckProcess([long]$request.hwnd, [int]$request.pid) }
     switch ([string]$request.action) {
         # The leading comma keeps one-item and empty arrays from being unrolled by the pipeline.
         'windows' { return ,@([CocoNative]::Windows([int]$request.exclude)) }
@@ -462,12 +486,15 @@ function Invoke-Request($request) {
         'release' { [CocoNative]::Release([long]$request.hwnd); return $true }
         'close' { [CocoNative]::Close([long]$request.hwnd); return $true }
         'focus' { return [CocoNative]::Focus([long]$request.hwnd) }
-        'capture' { return [CocoNative]::Capture([long]$request.hwnd, [int]$request.max, [string]$request.path) }
+        'capture' {
+            $r = $request.region
+            return [CocoNative]::Capture([long]$request.hwnd, [int]$request.max, [string]$request.path, [double]$r.x, [double]$r.y, [double]$r.width, [double]$r.height)
+        }
         'click' { [CocoNative]::Click([long]$request.hwnd, [double]$request.x, [double]$request.y, [string]$request.button, [int]$request.count); return $true }
         'move' { [CocoNative]::Move([long]$request.hwnd, [double]$request.x, [double]$request.y); return $true }
         'drag' { [CocoNative]::Drag([long]$request.hwnd, [double]$request.x, [double]$request.y, [double]$request.toX, [double]$request.toY); return $true }
         'scroll' { [CocoNative]::Scroll([long]$request.hwnd, [double]$request.x, [double]$request.y, [int]$request.amount); return $true }
-        'type' { [CocoNative]::Type([long]$request.hwnd, [string]$request.text); return $true }
+        'type' { [CocoNative]::Type([long]$request.hwnd, [string]$request.text, [bool]$request.continuation); return $true }
         'key' { [CocoNative]::Key([long]$request.hwnd, [string]$request.key); return $true }
         'launch' {
             if ($request.android) { [CocoNative]::Launch([string]$request.client, '/launch wsa://' + [string]$request.app) }

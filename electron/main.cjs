@@ -1,6 +1,8 @@
 const { app, BrowserWindow, ipcMain, safeStorage, dialog, nativeImage, nativeTheme, shell } = require('electron');
 const path = require('node:path');
-const { ConfigStore, validateSettings } = require('./config.cjs');
+const fs = require('node:fs/promises');
+const { SessionStore, connectQueue } = require('./sessions.cjs');
+const { ConfigStore } = require('./config.cjs');
 const { HistoryStore } = require('./history.cjs');
 const { WorkspaceTools } = require('./tools.cjs');
 const { WorkspaceManager } = require('./workspaces.cjs');
@@ -10,11 +12,57 @@ const { requestResponse, responseText } = require('./provider.cjs');
 
 app.setName('coco');
 if (process.env.COCO_USER_DATA) app.setPath('userData', process.env.COCO_USER_DATA);
-let win, config, history, manager;
+let win, config, history, manager, sessions;
+let changingSettings = false;
 let quitting = false, released = false;
 const devUrl = process.env.COCO_DEV_URL;
 
-function emit(event) { if (win && !win.isDestroyed()) win.webContents.send('coco:event', event); }
+function emit(event) {
+  if (event.type === 'workspaces' || (event.type === 'task' && ['开始', '完成'].includes(event.event?.title))) sessions?.schedule();
+  if (win && !win.isDestroyed()) win.webContents.send('coco:event', event);
+}
+function report(message) { emit({ type: 'notice', message, error: true }); }
+function resetSessions(items) {
+  if (!items.length) return;
+  for (const item of items) {
+    item.reset();
+    sessions.drafts.delete(item.agent.id);
+  }
+  emit({ type: 'sessions-cleared', agentIds: items.map(item => item.agent.id) });
+  sessions.schedule();
+}
+function assertReady() {
+  if (changingSettings || quitting) throw new Error('正在保存设置或退出，请稍后再试。');
+}
+async function discardHistory(work) {
+  const ids = new Set(history.summaries().map(t => t.id));
+  await work();
+  for (const t of history.summaries()) ids.delete(t.id);
+  if (ids.size) {
+    for (const item of engines()) item.forget(ids);
+    emit({ type: 'history-removed', ids: [...ids] });
+    sessions.schedule();
+  }
+}
+async function changeSettings(work) {
+  assertReady();
+  if (engines().some(item => item.active() || item.runningPromise || item.agent.queue.length)) throw new Error('请在所有任务和队列结束后再修改设置。');
+  changingSettings = true;
+  try {
+    const before = new Map(engines().map(item => [item, item.scopeFor()]));
+    const settings = await work();
+    for (const item of engines()) {
+      if (item.agent.profileId && !settings.profiles.some(p => p.id === item.agent.profileId)) item.agent.profileId = '';
+    }
+    resetSessions(engines().filter(item => before.has(item) && before.get(item) !== item.scopeFor()));
+    sessions.enabled = settings.restoreSession;
+    await discardHistory(() => history.prune(settings.historyDays));
+    await sessions.flush().catch(() => report('无法更新会话文件。'));
+    emit({ type: 'settings', settings });
+    manager.publish();
+    return settings;
+  } finally { changingSettings = false; }
+}
 function thumb(dataUrl) {
   const image = nativeImage.createFromDataURL(dataUrl);
   const small = image.getSize().width > 480 ? image.resize({ width: 480, quality: 'good' }) : image;
@@ -39,6 +87,9 @@ async function bootstrap() {
   const folders = new FolderStore(userData);
   await config.load();
   await history.load();
+  await history.prune(config.public().historyDays);
+  sessions = new SessionStore(userData, safeStorage, report);
+  const snapshot = await sessions.load(config.public().restoreSession);
   await folders.load();
 
   win = new BrowserWindow({
@@ -50,35 +101,62 @@ async function bootstrap() {
   });
   manager = new WorkspaceManager({
     win, emit, folders,
-    createEngine: (ws, agent) => new AgentEngine({ config, history, tools: new WorkspaceTools(manager, ws.id), emit: event => emit({ ...event, wsId: ws.id, agentId: agent.id }), thumb, workspace: ws, agent }),
+    createEngine: (ws, agent) => {
+      if (agent.profileId && !config.public().profiles.some(p => p.id === agent.profileId)) agent.profileId = '';
+      agent.engine = new AgentEngine({
+        config, history, tools: new WorkspaceTools(manager, ws.id, agent), workspace: ws, agent, thumb,
+        emit: event => emit({ ...event, wsId: ws.id, agentId: agent.id }),
+      });
+      agent.scheduler = connectQueue(agent, () => manager.publish(), report);
+      return agent.engine;
+    },
   });
-  manager.createWorkspace();
+  if (!await sessions.restore(snapshot, manager, history)) manager.createWorkspace();
+  sessions.manager = manager;
+  const retention = setInterval(() => discardHistory(() => history.prune(config.public().historyDays))
+    .catch(() => report('历史记录到期清理失败。')), 86400000);
+  retention.unref();
 
   handle('app:bootstrap', () => ({
+    drafts: Object.fromEntries(sessions.drafts),
     settings: config.public(), version: app.getVersion(), workspaces: manager.state(), activeId: manager.activeId,
     sessions: Object.fromEntries([...manager.workspaces.values()].flatMap(ws => [...ws.agents.values()].map(agent => [agent.id, structuredClone(agent.engine.tasks)]))),
   }));
-  handle('settings:save', input => {
-    if (engines().some(item => item.active())) throw new Error('请在 coco 停止工作后再修改设置。');
-    return config.save(input);
-  });
+  handle('settings:get', id => config.public(id));
+  handle('settings:save', input => changeSettings(() => config.save(input)));
+  handle('settings:remove', id => changeSettings(() => config.removeProfile(id)));
   handle('settings:test', async (input, vision = false) => {
-    const checked = validateSettings(input);
-    const settings = { ...checked, apiKey: String(input.apiKey || '').trim() || (input.clearApiKey ? '' : config.secret().apiKey) };
+    const settings = config.resolveTest(input);
     const started = Date.now();
-    const content = [{ type: 'input_text', text: vision ? 'Describe this app window in one short Chinese sentence. This is a connection test.' : 'Reply with OK. This is an API connection test.' }];
-    // The vision test uses coco's own window, never the desktop.
-    if (vision) { const image = await win.webContents.capturePage(); content.push({ type: 'input_image', image_url: thumb(image.toDataURL()), detail: 'low' }); }
+    const content = [{ type: 'input_text', text: vision ? 'Describe this app icon in one short Chinese sentence. This is a connection test.' : 'Reply with OK. This is an API connection test.' }];
+    // The settings panel can contain a revealed key. Use bundled art for the test.
+    if (vision) {
+      const image = nativeImage.createFromPath(path.join(__dirname, '..', 'build', 'icon.png'));
+      content.push({ type: 'input_image', image_url: image.toDataURL(), detail: 'low' });
+    }
     const result = await requestResponse(settings, [{ role: 'user', content }]);
     return { message: responseText(result) || '模型返回成功。', latency: Date.now() - started, vision };
   });
   handle('history:list', () => history.summaries());
-  handle('history:get', id => history.get(String(id)));
+  handle('history:get', id => history.read(String(id)));
+  handle('history:delete', id => discardHistory(() => history.remove(String(id))));
+  handle('history:clear', () => discardHistory(() => history.clear()));
+  handle('history:export', async id => {
+    const result = await dialog.showSaveDialog(win, {
+      title: '导出任务记录', defaultPath: 'coco-' + (id ? 'task' : 'history') + '.json',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    const rows = id ? [await history.read(String(id))] : await Promise.all(history.summaries().map(t => history.read(t.id)));
+    if (id && !rows[0]) throw new Error('任务记录不存在。');
+    await fs.writeFile(result.filePath, JSON.stringify(rows.filter(Boolean), null, 2), 'utf8');
+    return result.filePath;
+  });
 
   handle('workspace:create', () => { const ws = manager.createWorkspace(); manager.publish(); return ws.id; });
   handle('workspace:close', id => manager.closeWorkspace(id));
   handle('workspace:rename', (id, name) => manager.renameWorkspace(id, name));
-  handle('workspace:activate', id => manager.activate(id));
+  handle('workspace:activate', id => { manager.activate(id); sessions.schedule(); });
   ipcMain.on('tiles:layout', (event, wsId, rects) => { if (trusted(event)) manager.setRects(wsId, rects); });
   handle('tile:add', (wsId, hint) => manager.addTile(wsId, hint || {}).id);
   handle('tile:open', async (wsId, tileId, target) => { await manager.openTile(wsId, tileId, target); });
@@ -88,9 +166,16 @@ async function bootstrap() {
   handle('folder:choose', async wsId => {
     const ws = manager.get(wsId);
     const result = await dialog.showOpenDialog(win, { title: `选择「${ws.name}」的工作区文件夹`, defaultPath: ws.folder?.root, properties: ['openDirectory'] });
-    return result.canceled ? null : manager.setFolder(wsId, result.filePaths[0]);
+    if (result.canceled) return null;
+    const previous = ws.folder?.root;
+    const root = await manager.setFolder(wsId, result.filePaths[0]);
+    if (previous !== root) resetSessions([...ws.agents.values()].map(agent => agent.engine));
+    return root;
   });
-  handle('folder:clear', wsId => manager.clearFolder(wsId));
+  handle('folder:clear', async wsId => {
+    await manager.clearFolder(wsId);
+    resetSessions([...manager.get(wsId).agents.values()].map(agent => agent.engine));
+  });
   handle('folder:files', (wsId, query) => manager.folderFiles(wsId, query));
   handle('folder:reveal', async wsId => {
     const folder = manager.folderOf(wsId);
@@ -103,14 +188,42 @@ async function bootstrap() {
 
   handle('agent:add', (wsId, hint) => manager.addAgent(wsId, hint || {}));
   handle('agent:close', (wsId, agentId) => manager.closeAgent(wsId, agentId));
-  handle('agent:send', (wsId, text, agentId) => engine(wsId, agentId).send(text));
+  handle('agent:configure', (wsId, agentId, input) => {
+    assertReady();
+    const item = engine(wsId, agentId);
+    const { tileLabel, profileId } = item.agent;
+    if (input?.profileId) config.public(input.profileId);
+    if (item.runningPromise) throw new Error('请等任务结束。');
+    manager.configureAgent(wsId, agentId, input);
+    if (item.agent.tileLabel !== tileLabel || item.agent.profileId !== profileId) resetSessions([item]);
+  });
+  handle('agent:draft', (agentId, text) => {
+    const item = engines().find(e => e.agent.id === agentId);
+    if (item && !item.agent.closing && !item.workspace.closing && (!text || item.task?.status !== 'waiting_input')) sessions.draft(agentId, text);
+  });
+  handle('agent:enqueue', (wsId, agentId, prompt) => {
+    assertReady();
+    if (manager.get(wsId).changingFolder) throw new Error('请等文件夹切换完成。');
+    manager.agent(wsId, agentId).scheduler.enqueue(prompt);
+  });
+  handle('agent:cancel-queued', (wsId, agentId, id) => manager.agent(wsId, agentId).scheduler.cancel(id));
+  handle('agent:send', (wsId, text, agentId) => {
+    assertReady();
+    if (manager.get(wsId).changingFolder) throw new Error('请等文件夹切换完成。');
+    return engine(wsId, agentId).send(text);
+  });
   handle('agent:pause', (wsId, agentId) => engine(wsId, agentId).pause());
   handle('agent:resume', (wsId, agentId) => engine(wsId, agentId).resume());
-  handle('agent:stop', (wsId, agentId) => engine(wsId, agentId).stop());
+  handle('agent:stop', (wsId, agentId) => {
+    const task = engine(wsId, agentId).stop();
+    manager.publish();
+    return task;
+  });
   handle('agent:answer', (wsId, text, agentId) => engine(wsId, agentId).answer(text));
   handle('agent:reset', (wsId, agentId) => {
     const agent = manager.agent(wsId, agentId);
     agent.engine.reset();
+    sessions.draft(agent.id, '');
     emit({ type: 'agent-reset', wsId, agentId: agent.id });
   });
   handle('window:action', action => {
@@ -130,9 +243,13 @@ async function bootstrap() {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    clearInterval(retention);
     for (const item of engines()) item.stop();
     Promise.race([Promise.allSettled(engines().map(item => item.runningPromise)), new Promise(resolve => setTimeout(resolve, 3000))])
-      .then(() => manager.dispose())
+      .then(async () => {
+        await Promise.allSettled([history.flush(), sessions.flush()]);
+        await manager.dispose();
+      })
       .finally(() => { released = true; win.close(); });
   });
   win.on('closed', () => { win = null; });
@@ -147,4 +264,5 @@ else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
   app.whenReady().then(bootstrap).catch(error => { dialog.showErrorBox('coco 无法启动', error.message); app.exit(1); });
   app.on('window-all-closed', () => app.quit());
+  app.on('will-quit', () => require('./ocr.cjs').shutdown());
 }

@@ -7,6 +7,7 @@ function setup(t) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const events = [];
   const tools = new WorkspaceTools({
+    describe: () => [{ tile: 'A', kind: 'android' }],
     input: async () => { events.push('input'); },
     web: async () => { events.push('web'); return { ok: true }; },
     capture: async () => {
@@ -19,7 +20,7 @@ function setup(t) {
 
 test('click waits locally for two seconds and captures only the final state', async t => {
   const { tools, events } = setup(t);
-  const result = tools.execute('act', { tile: 'A', action: 'click', x: 500, y: 100 });
+  const result = tools.execute('act', { tile: 'A', observe: 'image', action: 'click', x: 500, y: 100 });
   await tick();
   assert.deepEqual(events, ['input']);
   t.mock.timers.tick(1999);
@@ -32,7 +33,7 @@ test('click waits locally for two seconds and captures only the final state', as
 
 test('slow navigation waits for the requested delay before returning a single screenshot', async t => {
   const { tools, events } = setup(t);
-  const result = tools.execute('web', { tile: 'A', action: 'navigate', url: 'https://example.com', wait_after: 6 });
+  const result = tools.execute('web', { tile: 'A', observe: 'image', action: 'navigate', url: 'https://example.com', wait_after: 6 });
   await tick();
   t.mock.timers.tick(5999);
   await tick();
@@ -45,7 +46,7 @@ test('slow navigation waits for the requested delay before returning a single sc
 test('stop interrupts the local delay without taking a screenshot', async t => {
   const { tools, events } = setup(t);
   const controller = new AbortController();
-  const result = tools.execute('act', { tile: 'A', action: 'key', key: 'ENTER', wait_after: 15 }, controller.signal);
+  const result = tools.execute('act', { tile: 'A', observe: 'image', action: 'key', key: 'ENTER', wait_after: 15 }, controller.signal);
   await tick();
   controller.abort();
   await assert.rejects(result, /任务已停止/);
@@ -56,14 +57,14 @@ test('stop interrupts the local delay without taking a screenshot', async t => {
 test('invalid delay is rejected before performing the action', async t => {
   const { tools, events } = setup(t);
   for (const wait_after of [-1, 16, 'invalid']) {
-    await assert.rejects(tools.execute('act', { tile: 'A', action: 'click', wait_after }), /截图等待时间/);
+    await assert.rejects(tools.execute('act', { tile: 'A', observe: 'image', action: 'click', wait_after }), /截图等待时间/);
   }
   assert.deepEqual(events, []);
 });
 
 test('explicit wait captures once without an additional post-action delay', async t => {
   const { tools, events } = setup(t);
-  const result = tools.execute('act', { tile: 'A', action: 'wait', seconds: 3 });
+  const result = tools.execute('act', { tile: 'A', observe: 'image', action: 'wait', seconds: 3 });
   t.mock.timers.tick(3000);
   assert.equal((await result).images.length, 1);
   assert.deepEqual(events, ['capture']);

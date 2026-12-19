@@ -69,6 +69,7 @@ export function TileArea({ ws, layout, size, focused, zoomed, containerRef, onFo
       const box = zoomedTile ? (tile.id === zoomedTile ? { x: 0, y: 0, width: size.width, height: size.height } : null) : boxes.get(tile.id);
       if (!box) return null;
       return <TileFrame key={tile.id} wsId={ws.id} folder={ws.folder} tile={tile} box={box} focused={tile.id === focused} zoomed={tile.id === zoomedTile}
+        assigned={ws.agents.filter(agent => agent.tileLabel === tile.label).map(agent => agent.name).join('、')}
         onFocus={() => onFocus(tile.id)} onAdd={dir => onAdd(tile.id, dir)} onClose={() => onClose(tile.id)}
         onZoom={() => onZoom(tile.id === zoomedTile ? null : tile.id)} onOpen={target => onOpen(tile.id, target)}
         onNav={(action, url) => onNav(tile.id, action, url)} />;
@@ -80,18 +81,18 @@ export function TileArea({ ws, layout, size, focused, zoomed, containerRef, onFo
 }
 
 interface FrameProps {
-  wsId: string; folder: string | null; tile: TileState; box: Rect; focused: boolean; zoomed: boolean;
+  wsId: string; folder: string | null; tile: TileState; box: Rect; focused: boolean; zoomed: boolean; assigned: string;
   onFocus(): void; onAdd(dir: SplitDir): void; onClose(): void; onZoom(): void;
   onOpen(target: OpenTarget): Promise<void>; onNav(action: 'back' | 'forward' | 'reload' | 'url', url?: string): void;
 }
 
-function TileFrame({ wsId, folder, tile, box, focused, zoomed, onFocus, onAdd, onClose, onZoom, onOpen, onNav }: FrameProps) {
+function TileFrame({ wsId, folder, tile, box, focused, zoomed, assigned, onFocus, onAdd, onClose, onZoom, onOpen, onNav }: FrameProps) {
   const Icon = KIND_ICON[tile.kind];
   const web = tile.kind === 'web';
   const launcher = tile.kind === 'empty' || (tile.kind !== 'web' && tile.status === 'error');
   return <section className={`tile${focused ? ' focused' : ''}`} style={{ left: box.x, top: box.y, width: box.width, height: box.height }} onMouseDown={onFocus} aria-label={`拼贴 ${tile.label}`}>
     <header className="tile-head">
-      <span className="tile-label">{tile.label}</span>
+      <span className={assigned ? 'tile-label assigned' : 'tile-label'} title={assigned ? '已分配给' + assigned : undefined}>{tile.label}</span>
       {web ? <>
         <button className="tile-btn" title="后退" disabled={!tile.canBack} onClick={() => onNav('back')}><ArrowLeft size={14} /></button>
         <button className="tile-btn" title="刷新" onClick={() => onNav('reload')}><RotateCw size={13} /></button>
@@ -101,7 +102,9 @@ function TileFrame({ wsId, folder, tile, box, focused, zoomed, onFocus, onAdd, o
         <button className="tile-btn" title="向右拆分" onClick={() => onAdd('right')}><Columns2 size={14} /></button>
         <button className="tile-btn" title="向下拆分" onClick={() => onAdd('down')}><Rows2 size={14} /></button>
         <button className="tile-btn" title={zoomed ? '还原' : '最大化'} onClick={onZoom}>{zoomed ? <Minimize2 size={13} /> : <Maximize2 size={13} />}</button>
-        <button className="tile-btn close" title={tile.kind === 'empty' ? '关闭拼贴' : '关闭拼贴和其中的应用'} onClick={onClose}><X size={14} /></button>
+        <button className="tile-btn close" title={assigned
+          ? tile.kind === 'empty' ? '请先解除分身的拼贴分配' : '关闭内容并为分身保留空拼贴'
+          : tile.kind === 'empty' ? '关闭拼贴' : '关闭拼贴和其中的应用'} onClick={onClose}><X size={14} /></button>
       </div>
       {(tile.status === 'loading' || tile.status === 'launching') && <span className="loading-bar" />}
     </header>

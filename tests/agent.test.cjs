@@ -353,6 +353,11 @@ test('after reconnecting, files stay readable and screen input waits for a fresh
     return message('完成');
   });
   engine.tools.schemas = () => ['tiles', 'look', 'act', 'web', 'folder'].map(name => ({ type: 'function', name }));
+  const execute = engine.tools.execute;
+  engine.tools.execute = async (...args) => {
+    const result = await execute(...args);
+    return args[0] === 'look' ? { ...result, images: [{ tile: args[1].tile, dataUrl: 'mock' }] } : result;
+  };
   engine.sleep = async () => {};
   await engine.send('按手册作答'); await engine.runningPromise;
   assert.deepEqual(executions.map(item => item[0]), ['folder', 'look', 'act']);

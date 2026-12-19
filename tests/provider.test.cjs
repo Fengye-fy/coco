@@ -50,3 +50,12 @@ test('forced planning tool selection reaches the provider request body', async (
     return { ok: true, status: 200, text: async () => JSON.stringify({ status: 'completed', output: [] }) };
   } });
 });
+
+test('provider never forwards the request or credentials to a redirect target', async () => {
+  let cancelled = false;
+  await assert.rejects(requestResponse(settings, [], { fetchImpl: async (_url, options) => {
+    assert.equal(options.redirect, 'manual');
+    return { status: 307, body: { cancel: async () => { cancelled = true; } } };
+  } }), error => !error.retryable && error.status === 307 && /重定向/.test(error.message));
+  assert.equal(cancelled, true);
+});

@@ -103,11 +103,11 @@ test('workspace tools only ever address their own workspace', async () => {
   const tools = new WorkspaceTools(manager, 'ws-mine');
   assert.deepEqual(tools.schemas().map(schema => schema.name), ['tiles', 'look', 'act', 'web']);
   assert.ok(!TOOL_SCHEMAS.some(schema => /desktop|terminal|files/.test(schema.name)));
-  const overview = await tools.execute('look', {});
+  const overview = await tools.execute('look', { mode: 'image' });
   assert.equal(overview.images.length, 1, 'empty tiles are not captured');
   assert.equal(overview.images[0].detail, 'low');
-  const acted = await tools.execute('act', { tile: 'A', action: 'key', key: 'ENTER' });
-  assert.equal(acted.images.length, 1, 'every action returns a fresh screenshot');
+  const acted = await tools.execute('act', { tile: 'A', observe: 'image', action: 'key', key: 'ENTER' });
+  assert.equal(acted.images.length, 1, 'image mode returns a fresh screenshot');
   assert.ok(calls.every(entry => entry[1] === 'ws-mine'));
   assert.equal(tools.describe('act', { tile: 'A', action: 'click', x: 12.4, y: 99 }), 'A · 点击 (12, 99)');
   assert.match(await tools.summary(),/A: web "Example" https:\/\/example.com\nB: empty/);

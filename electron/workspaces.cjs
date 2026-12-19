@@ -1,4 +1,5 @@
 const { app, Menu, WebContentsView, screen, session } = require('electron');
+const { setTimeout: delay } = require('node:timers/promises');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -11,7 +12,77 @@ const PARTITION = 'persist:coco-web';
 const LABELS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const MAX_TILES = 12;
 const JUNK_APP = /uninstall|卸载|readme|release notes|帮助|help|documentation|website|manual|license|许可|网站/i;
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = (ms, signal) => delay(ms, undefined, { signal: signal ?? undefined });
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function check(signal, tile) {
+  if (signal?.aborted) throw new Error('任务已停止。');
+  if (tile?.closed) throw new Error('拼贴已关闭。');
+}
+
+function disconnected(ws, tile) {
+  return tile.fileRoot && tile.fileRoot !== ws.folder?.root && (!tile.view || /^file:/i.test(tile.url));
+}
+
+function tileSignal(tile, signal) {
+  return signal ? AbortSignal.any([signal, tile.lifetime.signal]) : tile.lifetime.signal;
+}
+
+// Cancel the caller's wait without releasing a lock that another operation still owns.
+function interruptible(job, signal) {
+  if (!signal) return job;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new Error('任务已停止。'));
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    job.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+function savedWebUrl(value) {
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+    if ([...url.searchParams.keys()].some(key => /token|auth|key|pass|code|secret|signature|session/i.test(key))) return '';
+    url.hash = '';
+    return url.href;
+  } catch { return ''; }
+}
+
+function validateRegion(region) {
+  if (region == null) return;
+  const { x, y, width, height } = region;
+  if (![x, y, width, height].every(Number.isFinite) || x < 0 || y < 0 || width <= 0 || height <= 0 || x + width > 1000 || y + height > 1000) {
+    throw new Error('截图区域必须在拼贴内，坐标范围为 0–1000，宽高必须大于零。');
+  }
+}
+
+function cropRect(region, { width, height }) {
+  if (!region) return undefined;
+  const x = Math.floor(region.x * width / 1000), y = Math.floor(region.y * height / 1000);
+  return {
+    x, y,
+    width: Math.min(width, Math.ceil((region.x + region.width) * width / 1000)) - x,
+    height: Math.min(height, Math.ceil((region.y + region.height) * height / 1000)) - y,
+  };
+}
+
+// A new HWND alone is never evidence that the requested app opened.
+function matchesWindow(item, target) {
+  if (!target) return false;
+  if (target.android) return item.className === target.id && /^WsaClient$/i.test(item.process);
+  if (target.file) {
+    const title = item.title.trim().toLowerCase(), file = target.file.toLowerCase();
+    return title === file || title.startsWith(file + ' - ') || title.startsWith(file + ' — ');
+  }
+  const processName = String(item.process || '').toLowerCase();
+  if (!processName || /^(applicationframehost|explorer|wsaclient)$/.test(processName)) return false;
+  const normalize = text => String(text || '').toLowerCase().replace(/\.exe$/, '').replace(/[\s_-]/g, '');
+  const packageName = String(target.id || '').split(/[!_]/)[0].split('.').at(-1);
+  const exe = path.win32.basename(String(target.id || ''));
+  if (/^(notepad|记事本)$/i.test(target.name) || /^(?:Microsoft\.)?WindowsNotepad_/i.test(target.id)) return processName === 'notepad';
+  return [target.name, exe, packageName].some(name => normalize(name) === normalize(processName));
+}
 
 function normalizeUrl(input) {
   const text = String(input || '').trim();
@@ -39,14 +110,32 @@ function findApp(apps, query, android) {
   return pool.find(item => item.name.toLowerCase() === q) || pool.find(item => item.name.toLowerCase().startsWith(q)) || pool.find(item => item.name.toLowerCase().includes(q)) || null;
 }
 
-const READ_PAGE = `(() => {
+const readPage = visibleOnly => `(() => {
+  const visible = r => r.width > 0 && r.height > 0 && (!${Boolean(visibleOnly)} ||
+    (r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth));
+  document.querySelectorAll('[data-coco-id]').forEach(el => el.removeAttribute('data-coco-id'));
   const controls = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]'))
-    .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
-    .slice(0, 150).map((el, index) => {
+    .map((el, index) => ({ el, index }))
+    .filter(({ el }) => visible(el.getBoundingClientRect()) && getComputedStyle(el).visibility === 'visible')
+    .slice(0, 150).map(({ el, index }) => {
       el.setAttribute('data-coco-id', String(index));
-      return { element: index, tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || undefined, text: (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || '').trim().replace(/\\s+/g, ' ').slice(0, 120) };
+      const label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title');
+      const text = label || (el.matches('input,textarea,select') || el.isContentEditable || el.querySelector('textarea,[contenteditable]') ? '' : el.innerText);
+      return { element: index, tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || undefined, text: (text || '').trim().replace(/\\s+/g, ' ').slice(0, 120) };
     });
-  return { title: document.title, url: location.href, text: (document.body ? document.body.innerText : '').slice(0, 16000), controls };
+  // innerText also includes the contents of some editors. Omit editable text from page reads.
+  let text = '';
+  if (document.body) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node; text.length < 16000 && (node = walker.nextNode());) {
+      const parent = node.parentElement;
+      if (!parent || parent.isContentEditable || parent.closest('textarea,select,script,style,noscript') || !node.nodeValue.trim()) continue;
+      range.selectNodeContents(node);
+      if (visible(range.getBoundingClientRect()) && getComputedStyle(parent).visibility === 'visible') text += node.nodeValue.trim() + '\\n';
+    }
+  }
+  return { title: document.title, url: location.href, text: text.slice(0, 16000), controls };
 })()`;
 
 const KEY_NAMES = { ENTER: 'Enter', RETURN: 'Enter', ESC: 'Escape', ESCAPE: 'Escape', TAB: 'Tab', SPACE: 'Space', BACKSPACE: 'Backspace', DELETE: 'Delete', DEL: 'Delete', UP: 'Up', DOWN: 'Down', LEFT: 'Left', RIGHT: 'Right', HOME: 'Home', END: 'End', PAGEUP: 'PageUp', PAGEDOWN: 'PageDown', INSERT: 'Insert', PLUS: 'Plus', MINUS: '-' };
@@ -115,11 +204,95 @@ class WorkspaceManager {
     const { id, label, kind, title, url, status, error, canBack, canForward, hint } = tile;
     return { id, label, kind, title, url, status, error, canBack: Boolean(canBack), canForward: Boolean(canForward), hint };
   }
-  state() { return [...this.workspaces.values()].map(ws => ({ id: ws.id, name: ws.name, folder: ws.folder?.root || null, agents: [...ws.agents.values()].map(({ id, name, hint }) => ({ id, name, hint })), tiles: [...ws.tiles.values()].map(tile => this.publicTile(tile)) })); }
+  state() {
+    return [...this.workspaces.values()].map(ws => ({
+      id: ws.id, name: ws.name, folder: ws.folder?.root || null,
+      agents: [...ws.agents.values()].map(({ id, name, hint, profileId, tileLabel, queue }) =>
+        ({ id, name, hint, profileId, tileLabel, queue: [...(queue || [])] })),
+      tiles: [...ws.tiles.values()].map(tile => this.publicTile(tile)),
+    }));
+  }
+  // Store layout identifiers, never live tasks, pending prompts, file paths or OS window handles.
+  serializableState() {
+    const workspaces = [...this.workspaces.values()].filter(ws => !ws.closing).map(ws => ({
+      id: ws.id, name: ws.name, focused: ws.focused,
+      agents: [...ws.agents.values()].filter(agent => !agent.closing).map(({ id, name, hint, profileId, tileLabel }) =>
+        ({ id, name, hint, profileId, tileLabel })),
+      tiles: [...ws.tiles.values()].map(({ id, label, hint, kind, url }) =>
+        ({ id, label, hint, url: kind === 'web' ? savedWebUrl(url) : '' })),
+    }));
+    return { version: 1, activeId: this.activeId, workspaces };
+  }
+  async restoreState(state) {
+    if (this.workspaces.size || state?.version !== 1 || !Array.isArray(state.workspaces)) return false;
+    const ids = new Set(), names = new Set(), pages = [];
+    const valid = id => typeof id === 'string' && UUID.test(id) && !ids.has(id);
+    const hint = value => ({
+      near: UUID.test(value?.near) ? value.near : null,
+      dir: ['down', 'right'].includes(value?.dir) ? value.dir : 'auto',
+    });
+    for (const row of state.workspaces) {
+      const name = typeof row?.name === 'string' ? row.name.trim().slice(0, 24) : '';
+      if (!name || names.has(name) || !valid(row.id) || !Array.isArray(row.tiles) || !Array.isArray(row.agents)) continue;
+      const ws = this.newWorkspace(row.id, name);
+      names.add(name);
+      ids.add(ws.id);
+      const labels = new Set();
+      for (const item of row.tiles.slice(0, MAX_TILES)) {
+        if (!valid(item?.id) || !/^[A-Z]$/.test(item.label) || labels.has(item.label)) continue;
+        const tile = this.newTile(item.id, item.label, hint(item.hint));
+        ids.add(tile.id);
+        labels.add(tile.label);
+        ws.tiles.set(tile.id, tile);
+        const url = savedWebUrl(item.url);
+        if (url) pages.push({ ws, tile, url });
+      }
+      ws.focused = ws.tiles.has(row.focused) ? row.focused : ws.tiles.keys().next().value || null;
+      for (const item of row.agents.slice(0, 12)) {
+        if ((item?.id !== ws.id && !valid(item?.id)) || ws.agents.has(item.id)) continue;
+        if (item.tileLabel && !labels.has(item.tileLabel)) {
+          if (!/^[A-Z]$/.test(item.tileLabel) || ws.tiles.size >= MAX_TILES) continue;
+          const tile = this.newTile(randomUUID(), item.tileLabel, hint());
+          ws.tiles.set(tile.id, tile);
+          labels.add(tile.label);
+        }
+        ids.add(item.id);
+        this.registerAgent(ws, {
+          id: item.id, name: String(item.name || `分身 ${ws.agents.size + 1}`).slice(0, 24),
+          hint: hint(item.hint), tileLabel: item.tileLabel || '',
+          profileId: typeof item.profileId === 'string' ? item.profileId.slice(0, 128) : '',
+        });
+      }
+      if (!ws.agents.size) this.addAgent(ws.id, {}, true);
+      const root = this.folders?.get(ws.name);
+      if (root) ws.folder = await WorkspaceFolder.open(root).catch(() => null);
+    }
+    if (!this.workspaces.size) return false;
+    this.activeId = this.workspaces.has(state.activeId) ? state.activeId : this.workspaces.keys().next().value;
+    // Never block application startup on network requests. Readiness is enforced before capture/input.
+    for (const { ws, tile, url } of pages) this.loadWeb(ws, tile, url).catch(error => {
+      if (!tile.closed) this.reset(ws, tile, error.message);
+    });
+    return true;
+  }
+  configureAgent(wsId, agentId, settings) {
+    const ws = this.get(wsId), agent = this.agent(wsId, agentId);
+    if (agent.engine.active() || agent.queue?.length) throw new Error('请在分身任务和队列结束后再修改。');
+    const { tileLabel = agent.tileLabel, profileId = agent.profileId } = settings || {};
+    if (typeof tileLabel !== 'string' || typeof profileId !== 'string' || profileId.length > 128) throw new Error('无效的分身设置。');
+    const label = tileLabel ? this.tileByLabel(ws, tileLabel).label : '';
+    if (label !== agent.tileLabel || profileId !== agent.profileId) {
+      agent.tileLabel = label;
+      agent.profileId = profileId;
+      this.publish();
+    }
+    return { profileId, tileLabel: label };
+  }
   agent(wsId, agentId) {
     const ws = this.get(wsId);
+    if (ws.changingFolder && !ws.renaming) throw new Error('正在更新文件夹，请稍后再试。');
     const agent = agentId === undefined ? ws.agents.values().next().value : ws.agents.get(agentId);
-    if (!agent || agent.closing) throw new Error('Agent 分身不存在或正在关闭。');
+    if (ws.closing || !agent || agent.closing) throw new Error('Agent 分身不存在或正在关闭。');
     return agent;
   }
   addAgent(wsId, hint = {}, initial = false) {
@@ -131,17 +304,22 @@ class WorkspaceManager {
     let n = 1;
     const names = new Set([...ws.agents.values()].map(agent => agent.name));
     while (names.has(`分身 ${n}`)) n++;
-    const agent = { id: initial ? ws.id : randomUUID(), name: `分身 ${n}`, hint: { near: hint.near || null, dir: hint.dir || 'auto' }, engine: null, closing: false };
+    const agent = this.registerAgent(ws, { id: initial ? ws.id : randomUUID(), name: `分身 ${n}`, hint: { near: hint.near || null, dir: hint.dir || 'auto' } });
+    if (!initial) this.publish();
+    return agent.id;
+  }
+  registerAgent(ws, fields) {
+    const agent = { tileLabel: '', profileId: '', ...fields, queue: [], engine: null, closing: false };
     agent.engine = this.createEngine(ws, agent);
     ws.agents.set(agent.id, agent);
     ws.engine = ws.agents.values().next().value.engine;
-    if (!initial) this.publish();
-    return agent.id;
+    return agent;
   }
   async closeAgent(wsId, agentId) {
     const ws = this.get(wsId), agent = this.agent(wsId, agentId);
     if ([...ws.agents.values()].filter(item => !item.closing).length <= 1) throw new Error('至少保留一个 Agent 分身。');
     agent.closing = true;
+    agent.queue.length = 0;
     agent.engine.stop();
     await agent.engine.runningPromise;
     ws.agents.delete(agent.id);
@@ -155,57 +333,77 @@ class WorkspaceManager {
     return null;
   }
 
+  newWorkspace(id, name) {
+    const ws = { id, name, tiles: new Map(), rects: new Map(), focused: null, engine: null, agents: new Map(), folder: null, closing: false };
+    this.workspaces.set(id, ws);
+    return ws;
+  }
   createWorkspace() {
     const used = new Set([...this.workspaces.values()].map(ws => ws.name));
     let n = 1;
     while (used.has(`coco ${n}`)) n++;
-    const ws = { id: randomUUID(), name: `coco ${n}`, tiles: new Map(), rects: new Map(), focused: null, engine: null, agents: new Map(), folder: null, closing: false };
-    this.workspaces.set(ws.id, ws);
+    const ws = this.newWorkspace(randomUUID(), `coco ${n}`);
     this.addAgent(ws.id, {}, true);
     this.addTile(ws.id);
     if (!this.activeId) this.activeId = ws.id;
     const saved = this.folders?.get(ws.name);
-    if (saved) WorkspaceFolder.open(saved).then(folder => { if (this.workspaces.has(ws.id) && !ws.folder) { ws.folder = folder; this.publish(); } }).catch(() => {});
+    if (saved) WorkspaceFolder.open(saved).then(folder => {
+      if (this.workspaces.has(ws.id) && !ws.folder && !ws.changingFolder && !ws.folderChanged && this.folders.get(ws.name) === saved && !this.busy(ws)) {
+        ws.folder = folder;
+        this.publish();
+      }
+    }).catch(() => {});
     return ws;
   }
   async closeWorkspace(id) {
     const ws = this.get(id);
-    if (this.workspaces.size === 1) throw new Error('至少保留一个工作区。');
+    if (ws.closing || [...this.workspaces.values()].filter(item => !item.closing).length <= 1) throw new Error('至少保留一个工作区。');
     ws.closing = true;
-    for (const agent of ws.agents.values()) agent.engine.stop();
+    for (const agent of ws.agents.values()) { agent.queue.length = 0; agent.engine.stop(); }
     await Promise.allSettled([...ws.agents.values()].map(agent => agent.engine.runningPromise));
     await Promise.allSettled([...ws.tiles.keys()].map(tileId => this.closeTile(id, tileId, false)));
     this.workspaces.delete(id);
-    if (this.activeId === id) this.activeId = this.workspaces.keys().next().value;
+    if (this.activeId === id) this.activeId = [...this.workspaces.values()].find(item => !item.closing).id;
     this.publish();
     return this.activeId;
   }
-  renameWorkspace(id, name) {
+  async renameWorkspace(id, name) {
     const text = String(name || '').trim().slice(0, 24);
     if (!text) throw new Error('名称不能为空。');
+    if ([...this.workspaces.values()].some(item => item.id !== id && item.name === text)) throw new Error('已有同名工作区。');
     const ws = this.get(id);
-    if (ws.folder && text !== ws.name) this.folders?.rename(ws.name, text);
+    if (ws.changingFolder) throw new Error('正在更新文件夹。');
+    const previous = ws.name;
     ws.name = text;
+    if (ws.folder && text !== previous) {
+      ws.changingFolder = ws.renaming = true;
+      try { await this.folders?.rename(previous, text); }
+      catch (error) { ws.name = previous; throw error; }
+      finally { ws.changingFolder = ws.renaming = false; }
+    }
     this.publish();
   }
-  async setFolder(id, directory) {
+  busy(ws) {
+    return ws.closing || [...ws.agents.values()].some(agent => agent.engine.active() || agent.engine.runningPromise || agent.queue.length);
+  }
+  async changeFolder(id, directory) {
     const ws = this.get(id);
-    if ([...ws.agents.values()].some(agent => agent.engine.active())) throw new Error('coco 工作时不能更换文件夹。');
-    ws.folder = await WorkspaceFolder.open(directory);
-    await this.folders?.set(ws.name, ws.folder.root);
+    if (ws.changingFolder || this.busy(ws)) throw new Error('coco 工作时不能更换文件夹。');
+    ws.changingFolder = true;
+    try {
+      const folder = directory == null ? null : await WorkspaceFolder.open(directory);
+      await this.folders?.set(ws.name, folder?.root || null);
+      ws.folder = folder;
+      ws.folderChanged = true;
+    } finally { ws.changingFolder = false; }
     this.publish();
-    return ws.folder.root;
+    return ws.folder?.root || null;
   }
-  async clearFolder(id) {
-    const ws = this.get(id);
-    if ([...ws.agents.values()].some(agent => agent.engine.active())) throw new Error('coco 工作时不能更换文件夹。');
-    ws.folder = null;
-    await this.folders?.set(ws.name, null);
-    this.publish();
-  }
+  setFolder(id, directory) { return this.changeFolder(id, directory); }
+  clearFolder(id) { return this.changeFolder(id, null); }
   async folderFiles(id, query) {
     const ws = this.get(id);
-    return ws.folder ? (await ws.folder.find(query, 500)).filter(file => canOpen(file.name)).slice(0, 300) : [];
+    return ws.folder ? ws.folder.find(query, 300, undefined, canOpen) : [];
   }
   activate(id) {
     this.get(id);
@@ -217,13 +415,17 @@ class WorkspaceManager {
     if (ws.tiles.has(tileId)) ws.focused = tileId;
   }
 
+  newTile(id, label, hint) {
+    return { id, label, kind: 'empty', title: '新拼贴', url: '', status: 'idle', error: '', hint, revision: 0, lifetime: new AbortController() };
+  }
   addTile(wsId, hint = {}) {
     const ws = this.get(wsId);
+    if (ws.closing) throw new Error('工作区正在关闭。');
     if (ws.tiles.size >= MAX_TILES) throw new Error(`一个工作区最多 ${MAX_TILES} 个拼贴。`);
     const used = new Set([...ws.tiles.values()].map(tile => tile.label));
     const label = [...LABELS].find(letter => !used.has(letter));
     const near = hint.near && ws.tiles.has(hint.near) ? hint.near : ws.focused;
-    const tile = { id: randomUUID(), label, kind: 'empty', title: '新拼贴', url: '', status: 'idle', error: '', hint: { near, dir: ['right', 'down'].includes(hint.dir) ? hint.dir : 'auto' } };
+    const tile = this.newTile(randomUUID(), label, { near, dir: ['right', 'down'].includes(hint.dir) ? hint.dir : 'auto' });
     ws.tiles.set(tile.id, tile);
     ws.focused = tile.id;
     this.publish();
@@ -231,16 +433,43 @@ class WorkspaceManager {
   }
   emptyTile(ws) {
     const focused = ws.tiles.get(ws.focused);
-    if (focused?.kind === 'empty') return focused;
-    return [...ws.tiles.values()].find(tile => tile.kind === 'empty') || null;
+    const reserved = new Set([...ws.agents.values()].map(a => a.tileLabel));
+    const available = tile => tile?.kind === 'empty' && !tile.opening && !reserved.has(tile.label);
+    if (available(focused)) return focused;
+    return [...ws.tiles.values()].find(available) || null;
   }
-  async closeTile(wsId, tileId, publish = true) {
+  async reserve(ws, tile, signal, work) {
+    check(signal, tile);
+    if (ws.closing || tile.opening || tile.kind !== 'empty') throw new Error(`拼贴 ${tile.label} 已有内容或正在打开。`);
+    tile.opening = true;
+    try {
+      const result = await work();
+      check(signal, tile);
+      return result;
+    } finally { tile.opening = false; }
+  }
+  async closeTile(wsId, tileId, publish = true, signal, callerId) {
     const ws = this.get(wsId);
     const tile = this.tile(ws, tileId);
+    check(signal, tile);
     tile.closed = true;
-    ws.tiles.delete(tileId);
-    ws.rects.delete(tileId);
-    if (ws.focused === tileId) ws.focused = [...ws.tiles.keys()].at(-1) || null;
+    tile.lifetime.abort();
+    const bound = [...ws.agents.values()].filter(agent => agent.tileLabel === tile.label);
+    if (bound.length && !ws.closing) {
+      // Preserve the assignment (and layout slot) without allowing old actions onto its replacement.
+      for (const agent of bound) {
+        if (agent.id === callerId) continue;
+        agent.queue.length = 0;
+        agent.engine.stop();
+      }
+      const empty = this.newTile(tileId, tile.label, tile.hint);
+      empty.revision = tile.revision + 1;
+      ws.tiles.set(tileId, empty);
+    } else {
+      ws.tiles.delete(tileId);
+      ws.rects.delete(tileId);
+      if (ws.focused === tileId) ws.focused = [...ws.tiles.keys()].at(-1) || null;
+    }
     this.destroyView(tile);
     if (tile.hwnd) await this.layoutHost.call('close', { hwnd: tile.hwnd }).catch(() => {});
     if (publish) this.publish();
@@ -253,54 +482,63 @@ class WorkspaceManager {
     if (!view.webContents.isDestroyed()) view.webContents.close();
   }
   reset(ws, tile, error = '') {
+    tile.lifetime.abort();
     this.destroyView(tile);
-    Object.assign(tile, { hwnd: null, kind: 'empty', title: '新拼贴', url: '', status: 'idle', error, launch: null });
+    Object.assign(tile, this.newTile(tile.id, tile.label, tile.hint), {
+      hwnd: null, pid: null, bounds: null, visible: null, launch: null, fileRoot: null, error,
+      revision: tile.revision + 1, canBack: false, canForward: false,
+    });
     this.publish();
   }
 
   async openTile(wsId, tileId, target = {}) {
     const ws = this.get(wsId);
     const tile = this.tile(ws, tileId);
-    if (tile.kind !== 'empty' && tile.status !== 'error') throw new Error('这个拼贴已经打开了内容。');
+    if (tile.opening || (tile.kind !== 'empty' && tile.status !== 'error')) throw new Error('这个拼贴已经打开了内容。');
     if (tile.kind !== 'empty') this.reset(ws, tile);
     ws.focused = tile.id;
-    if (target.kind === 'web') return this.loadWeb(ws, tile, normalizeUrl(target.url));
-    if (target.kind === 'app') return this.launch(ws, tile, { id: String(target.id || ''), name: String(target.name || '应用'), android: Boolean(target.android) });
-    if (target.kind === 'window') return this.adoptExisting(ws, tile, String(target.hwnd || ''));
-    if (target.kind === 'file') return this.openFile(ws, tile, String(target.path || ''), target.mode);
-    throw new Error('未知的打开方式。');
+    return this.reserve(ws, tile, null, () => {
+      if (target.kind === 'web') return this.loadWeb(ws, tile, normalizeUrl(target.url));
+      if (target.kind === 'app') return this.launch(ws, tile, { id: String(target.id || ''), name: String(target.name || '应用'), android: Boolean(target.android) }, tile.lifetime.signal);
+      if (target.kind === 'window') return this.adoptExisting(ws, tile, String(target.hwnd || ''));
+      if (target.kind === 'file') return this.openFile(ws, tile, String(target.path || ''), target.mode, tile.lifetime.signal);
+      throw new Error('未知的打开方式。');
+    });
   }
 
   // ---- files from the workspace folder ----
-  async openFile(ws, tile, rel, mode) {
+  async openFile(ws, tile, rel, mode, signal) {
     if (!ws.folder) throw new Error('这个工作区还没有绑定文件夹。');
-    const { file, kind, name } = await ws.folder.openable(rel, mode);
-    return kind === 'web' ? this.loadLocal(ws, tile, file, name) : this.launchFile(ws, tile, file, name);
+    const source = ws.folder;
+    const { file, kind, name } = await source.openable(rel, mode);
+    check(signal, tile);
+    if (source !== ws.folder) throw new Error('绑定的文件夹已更改。');
+    return kind === 'web' ? this.loadLocal(ws, tile, file, name, signal) : this.launchFile(ws, tile, file, name, signal);
   }
-  async loadLocal(ws, tile, file, name) {
+  async loadLocal(ws, tile, file, name, signal) {
     if (!tile.view) tile.view = this.createView(ws, tile);
     tile.fileRoot = ws.folder.root;
     const url = pathToFileURL(file).href;
     Object.assign(tile, { kind: 'web', url, title: name, status: 'loading', error: '' });
     this.publish();
     this.schedulePlace();
-    await Promise.race([tile.view.webContents.loadURL(url).catch(() => {}), sleep(20000)]);
+    await this.loadUrl(tile, url, signal);
     return tile;
   }
-  async launchFile(ws, tile, file, name) {
+  async launchFile(ws, tile, file, name, signal) {
+    tile.fileRoot = ws.folder.root;
     Object.assign(tile, { kind: 'app', title: name, status: 'launching', error: '', launch: null });
     this.publish();
     try {
       const before = new Set((await this.windows()).map(item => item.hwnd));
-      await this.io.call('openFile', { path: file });
-      tile.launch = { before, package: null };
-      const found = await this.waitWindow(tile, before, null, 30000).catch(error => {
-        throw tile.closed ? error : new Error(`没有检测到 ${name} 的新窗口。它可能在已经开着的应用里打开了（比如记事本的新标签页），可以在「窗口」里把那个窗口接进来。`);
-      });
-      await this.adopt(ws, tile, found);
+      check(signal, tile);
+      await this.io.call('openFile', { path: file }, 15000, signal);
+      tile.launch = { before, target: { file: name } };
+      const found = await this.waitWindow(tile, before, tile.launch.target, 30000, signal);
+      await this.adopt(ws, tile, found, signal);
       return tile;
     } catch (error) {
-      if (!tile.closed) { tile.status = 'error'; tile.error = error.message; this.publish(); }
+      if (!tile.closed && !tile.hwnd) this.reset(ws, tile, error.message);
       throw error;
     }
   }
@@ -323,7 +561,7 @@ class WorkspaceManager {
     // Local pages opened from the workspace folder may only link to files inside that folder.
     const allowed = url => {
       if (/^(https?|about|data|blob):/i.test(url)) return true;
-      if (!/^file:/i.test(url) || !tile.fileRoot) return false;
+      if (!/^file:/i.test(url) || !tile.fileRoot || tile.fileRoot !== ws.folder?.root) return false;
       try { return inside(tile.fileRoot, fs.realpathSync(fileURLToPath(url))); } catch { return false; }
     };
     wc.setWindowOpenHandler(({ url }) => {
@@ -331,10 +569,10 @@ class WorkspaceManager {
       return { action: 'deny' };
     });
     wc.on('will-navigate', (event, url) => { if (!allowed(url)) event.preventDefault(); });
-    wc.on('did-start-loading', () => { tile.status = 'loading'; tile.error = ''; this.publish(); this.schedulePlace(); });
+    wc.on('did-start-loading', () => { tile.status = 'loading'; tile.error = ''; tile.revision++; this.publish(); this.schedulePlace(); });
     wc.on('did-stop-loading', () => { if (tile.status === 'loading') tile.status = 'ready'; sync(); });
-    wc.on('did-navigate', sync);
-    wc.on('did-navigate-in-page', sync);
+    wc.on('did-navigate', () => { tile.revision++; sync(); });
+    wc.on('did-navigate-in-page', () => { tile.revision++; sync(); });
     wc.on('page-title-updated', sync);
     wc.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
       if (!isMainFrame || code === -3) return;
@@ -361,18 +599,65 @@ class WorkspaceManager {
     });
     return view;
   }
-  async loadWeb(ws, tile, url) {
+  async loadWeb(ws, tile, url, signal) {
+    check(signal, tile);
     if (!tile.view) tile.view = this.createView(ws, tile);
     Object.assign(tile, { kind: 'web', url, title: new URL(url).hostname || url, status: 'loading', error: '' });
     this.publish();
     this.schedulePlace();
-    await Promise.race([tile.view.webContents.loadURL(url).catch(() => {}), sleep(20000)]);
+    await this.loadUrl(tile, url, signal);
     return tile;
   }
-  async waitLoad(wc, timeout = 15000) {
-    await sleep(120);
-    if (wc.isDestroyed() || !wc.isLoading()) return;
-    await Promise.race([new Promise(resolve => wc.once('did-stop-loading', resolve)), sleep(timeout)]);
+  async loadUrl(tile, url, signal) {
+    check(signal, tile);
+    const wc = tile.view.webContents;
+    const timer = new AbortController();
+    try {
+      await interruptible(Promise.race([
+        wc.loadURL(url).catch(error => {
+          if (error.code !== 'ERR_ABORTED' && !tile.closed) throw new Error(tile.error || error.message);
+        }),
+        sleep(20000, timer.signal),
+      ]), signal);
+    } finally { timer.abort(); }
+  }
+  async ready(tile, signal, timeout = 15000) {
+    const deadline = Date.now() + timeout;
+    const wc = tile.view?.webContents;
+    for (;;) {
+      check(signal, tile);
+      if (!wc || wc.isDestroyed() || wc !== tile.view?.webContents) throw new Error('网页拼贴已改变，请重新观察。');
+      if (tile.status === 'error') throw new Error(tile.error || '网页加载失败。');
+      if (tile.status === 'ready' && !wc.isLoadingMainFrame() && wc.getURL() && tile.view.getBounds().width > 1 && tile.view.getBounds().height > 1) return wc;
+      if (Date.now() >= deadline) throw new Error('网页尚未就绪，请等加载完成后重新观察。');
+      await sleep(70, signal);
+    }
+  }
+  // An explicit wait_after is handled by the caller. Default waits on web tiles can finish early
+  // once DOM mutations and navigation have settled, without taking intermediate screenshots.
+  async waitStable(wsId, label, ms, signal) {
+    const tile = this.tileByLabel(this.get(wsId), label);
+    check(signal, tile);
+    if (!tile.view || ms <= 450) return sleep(ms, signal);
+    const deadline = Date.now() + ms;
+    await sleep(180, signal);
+    const wc = await this.ready(tile, signal, Math.max(0, deadline - Date.now())).catch(() => null);
+    check(signal, tile);
+    if (!wc) return;
+    const remaining = Math.max(0, deadline - Date.now());
+    if (remaining < 300) return sleep(remaining, signal);
+    const probe = `new Promise(resolve => {
+      let quiet;
+      const done = () => { observer.disconnect(); clearTimeout(quiet); clearTimeout(limit); resolve(true); };
+      const observer = new MutationObserver(() => { clearTimeout(quiet); quiet = setTimeout(done, 300); });
+      const limit = setTimeout(done, ${remaining});
+      observer.observe(document, {childList:true, attributes:true, characterData:true, subtree:true});
+      quiet = setTimeout(done, 300);
+    })`;
+    const timer = new AbortController();
+    try {
+      await interruptible(Promise.race([wc.executeJavaScript(probe).catch(() => false), sleep(remaining, timer.signal)]), signal);
+    } finally { timer.abort(); }
   }
   navigate(wsId, tileId, action, url) {
     const tile = this.tile(this.get(wsId), tileId);
@@ -396,39 +681,44 @@ class WorkspaceManager {
   async desktopWindows() {
     return (await this.windows()).filter(item => !this.findByHwnd(item.hwnd)).map(({ hwnd, title, process: name }) => ({ hwnd, title, process: name }));
   }
-  async launch(ws, tile, entry) {
-    const catalog = await this.apps();
+  async launch(ws, tile, entry, signal) {
+    const catalog = await interruptible(this.apps(), signal);
+    check(signal, tile);
+    const listed = catalog.apps.find(app => app.id === entry.id && Boolean(app.android) === Boolean(entry.android));
+    if (!listed) throw new Error('应用未找到，请刷新应用列表。');
+    entry = listed;
     Object.assign(tile, { kind: entry.android ? 'android' : 'app', title: entry.name, status: 'launching', error: '', launch: null });
     this.publish();
     try {
       const existing = await this.windows();
       const before = new Set(existing.map(item => item.hwnd));
       if (entry.android && !catalog.client) throw new Error('没有找到 WSA（Windows 安卓子系统）。');
-      await this.io.call('launch', { app: entry.id, android: entry.android, client: catalog.client });
+      check(signal, tile);
+      await this.io.call('launch', { app: entry.id, android: entry.android, client: catalog.client }, 15000, signal);
       // WSA names each Android window's class after its package, so an app that is already running is found directly.
-      const running = entry.android && existing.find(item => item.className === entry.id && !this.findByHwnd(item.hwnd));
-      tile.launch = running ? null : { before, package: entry.android ? entry.id : null };
-      const found = running || await this.waitWindow(tile, before, entry.android ? entry.id : null, entry.android ? 60000 : 25000);
-      await this.adopt(ws, tile, found);
+      const running = entry.android ? existing.filter(item => matchesWindow(item, entry) && !this.findByHwnd(item.hwnd)) : [];
+      if (running.length > 1) throw new Error('找到多个候选窗口，请在「窗口」里选择。');
+      tile.launch = running.length ? null : { before, target: entry };
+      const found = running[0] || await this.waitWindow(tile, before, entry, entry.android ? 60000 : 25000, signal);
+      await this.adopt(ws, tile, found, signal);
       return tile;
     } catch (error) {
-      if (!tile.closed) { tile.status = 'error'; tile.error = error.message; this.publish(); }
+      if (!tile.closed && !tile.hwnd) this.reset(ws, tile, error.message);
       throw error;
     }
   }
   // Launchers (explorer, WsaClient) rarely own the window they open, so the new window is found by diffing.
-  async waitWindow(tile, before, androidPackage, timeout) {
+  async waitWindow(tile, before, target, timeout, signal) {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
-      await sleep(450);
-      if (tile.closed) throw new Error('拼贴已关闭。');
-      const fresh = (await this.windows()).filter(item => !before.has(item.hwnd) && !this.findByHwnd(item.hwnd));
-      // Prefer the window named after the package; after half the wait, any new WSA window will do.
-      const late = Date.now() > deadline - timeout / 2;
-      const match = androidPackage ? fresh.find(item => item.className === androidPackage) || (late && fresh.find(item => /^WsaClient$/i.test(item.process))) : fresh[0];
-      if (match) return match;
+      await sleep(Math.min(450, deadline - Date.now()), signal);
+      check(signal, tile);
+      const fresh = (await this.windows()).filter(item => !before.has(item.hwnd) && !this.findByHwnd(item.hwnd) && matchesWindow(item, target));
+      check(signal, tile);
+      if (fresh.length > 1) throw new Error('找到多个候选窗口，请在「窗口」里选择。');
+      if (fresh.length === 1) return fresh[0];
     }
-    throw new Error(androidPackage ? '安卓应用窗口没有出现。WSA 首次启动较慢，可以稍后重试。' : '没有检测到新窗口。如果应用已经在运行，请在「窗口」里接入它。');
+    throw new Error(target?.android ? '安卓应用窗口没有出现。WSA 首次启动较慢，可以稍后重试。' : '没有检测到匹配的新窗口。为避免接管无关应用，请在「窗口」里手动选择。');
   }
   async adoptExisting(ws, tile, hwnd) {
     const found = (await this.windows()).find(item => item.hwnd === hwnd);
@@ -436,12 +726,25 @@ class WorkspaceManager {
     tile.launch = null;
     return this.adopt(ws, tile, found);
   }
-  async adopt(ws, tile, found) {
-    if (tile.closed) return tile;
-    if (this.findByHwnd(found.hwnd)) throw new Error('该窗口已经在 coco 中。');
-    await this.layoutHost.call('attach', { hwnd: found.hwnd, owner: this.owner });
-    if (tile.kind === 'empty') tile.kind = /^WsaClient$/i.test(found.process) ? 'android' : 'app';
-    Object.assign(tile, { hwnd: found.hwnd, process: found.process, title: found.title, status: 'ready', error: '', adoptedAt: Date.now() });
+  async adopt(ws, tile, found, signal) {
+    check(signal, tile);
+    this.attaching ??= new Set();
+    if (this.findByHwnd(found.hwnd) || this.attaching.has(found.hwnd)) throw new Error('该窗口已经在 coco 中。');
+    this.attaching.add(found.hwnd);
+    try {
+      try {
+        await this.layoutHost.call('attach', { hwnd: found.hwnd, pid: found.pid, owner: this.owner }, 15000, signal);
+        if (this.disposing || tile.closed || ws.closing || signal?.aborted) throw new Error('拼贴已关闭或任务已停止。');
+      } catch (error) {
+        // A timed-out attach may still be executing in Win32. Queue its matching
+        // release before allowing another reservation for this same handle.
+        await this.layoutHost.call('release', { hwnd: found.hwnd, pid: found.pid }, 4000).catch(() => {});
+        throw error;
+      }
+      if (tile.kind === 'empty') tile.kind = /^WsaClient$/i.test(found.process) ? 'android' : 'app';
+      Object.assign(tile, { hwnd: found.hwnd, pid: found.pid, process: found.process, title: found.title, status: 'ready', error: '', adoptedAt: Date.now() });
+      tile.revision++;
+    } finally { this.attaching.delete(found.hwnd); }
     this.publish();
     await this.flushPlacement();
     return tile;
@@ -452,7 +755,7 @@ class WorkspaceManager {
       tile.relaunching = true;
       Object.assign(tile, { hwnd: null, status: 'launching' });
       this.publish();
-      this.waitWindow(tile, tile.launch.before, tile.launch.package, 20000)
+      this.waitWindow(tile, tile.launch.before, tile.launch.target, 20000)
         .then(found => this.adopt(ws, tile, found))
         .catch(() => { if (!tile.closed) this.reset(ws, tile, '应用窗口已关闭。'); })
         .finally(() => { tile.relaunching = false; });
@@ -467,8 +770,11 @@ class WorkspaceManager {
     if (!ws || !rects || typeof rects !== 'object') return;
     for (const [tileId, rect] of Object.entries(rects)) {
       if (!ws.tiles.has(tileId)) continue;
+      const old = ws.rects.get(tileId);
       ws.rects.set(tileId, rect && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) && rect.width > 8 && rect.height > 8
         ? { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) } : null);
+      const next = ws.rects.get(tileId);
+      if (old?.width !== next?.width || old?.height !== next?.height) ws.tiles.get(tileId).revision++;
     }
     for (const waiter of [...this.rectWaiters]) waiter();
     this.schedulePlace();
@@ -526,108 +832,195 @@ class WorkspaceManager {
     if (changed) this.publish();
   }
   // Desktop and Android apps take real mouse and keyboard input, so their workspace must be on screen first.
-  async reveal(ws, tile) {
+  async reveal(ws, tile, signal) {
+    check(signal, tile);
     if (this.activeId !== ws.id || !ws.rects.get(tile.id)) {
       this.activeId = ws.id;
       this.emit({ type: 'reveal', wsId: ws.id, tileId: tile.id });
-      await this.waitFor(() => Boolean(ws.rects.get(tile.id)));
+      await interruptible(this.waitFor(() => Boolean(ws.rects.get(tile.id))), signal);
     }
+    check(signal, tile);
+    if (this.activeId !== ws.id || !ws.rects.get(tile.id)) throw new Error('拼贴不可见。');
     if (this.win.isMinimized()) this.win.restore();
     if (!this.win.isFocused()) { this.win.show(); this.win.focus(); }
-    await this.flushPlacement();
-    await sleep(120);
+    await interruptible(this.flushPlacement(), signal);
+    await sleep(120, signal);
+    check(signal, tile);
+    if (this.activeId !== ws.id || !ws.rects.get(tile.id)) throw new Error('工作区画面已变化。');
   }
-  lock(work) {
-    const run = this.inputLock.then(work, work);
+  lock(work, signal) {
+    const run = this.inputLock.then(() => { check(signal); return work(); });
     this.inputLock = run.catch(() => {});
-    return run;
+    return interruptible(run, signal);
+  }
+  revision(wsId, label) {
+    const tile = this.tileByLabel(this.get(wsId), label);
+    return `${tile.id}/${tile.revision}/${tile.hwnd || ''}`;
+  }
+  // Acquired once by the tool layer, spanning action, local wait and observation.
+  // Native input and capture take the global OS lock inside this lock, never in reverse.
+  withTileLock(wsId, label, signal, work) {
+    const ws = this.get(wsId);
+    const tile = this.tileByLabel(ws, label);
+    const run = (tile.sequence || Promise.resolve()).then(() => {
+      check(signal, tile);
+      if (ws.closing || this.disposing || ws.tiles.get(tile.id) !== tile) throw new Error('目标拼贴已更换。');
+      if (disconnected(ws, tile)) throw new Error('此拼贴来自已解绑的文件夹，请重新绑定或手动关闭。');
+      return work();
+    });
+    tile.sequence = run.then(() => {}, () => {});
+    return interruptible(run, signal);
   }
 
   // ---- agent surface: everything here is scoped to one workspace ----
   describe(wsId) {
     const ws = this.get(wsId);
     return [...ws.tiles.values()].map(tile => {
+      if (disconnected(ws, tile)) return { tile: tile.label, status: 'error', kind: tile.kind, title: '文件夹已解绑' };
       const rect = ws.rects.get(tile.id);
       return { tile: tile.label, kind: tile.kind, title: tile.title, url: tile.kind === 'web' ? tile.url : undefined, status: tile.status, error: tile.error || undefined, size: rect ? `${rect.width}×${rect.height}` : undefined, focused: ws.focused === tile.id || undefined };
     });
   }
-  async agentOpenWeb(wsId, url) {
-    const ws = this.get(wsId);
-    const tile = this.emptyTile(ws) || this.addTile(wsId);
-    await this.loadWeb(ws, tile, normalizeUrl(url));
-    await this.waitFor(() => ws.rects.has(tile.id));
-    return tile;
+  async agentOpen(ws, signal, label, open) {
+    check(signal);
+    if (ws.closing || this.disposing) throw new Error('工作区正在关闭。');
+    const tile = label ? this.tileByLabel(ws, label) : this.emptyTile(ws) || this.addTile(ws.id);
+    return this.reserve(ws, tile, signal, async () => {
+      await interruptible(this.waitFor(() => ws.rects.has(tile.id)), signal);
+      check(signal, tile);
+      return open(tile, tileSignal(tile, signal));
+    });
   }
-  async agentOpenApp(wsId, name, android) {
+  async agentOpenWeb(wsId, url, signal, label) {
+    const ws = this.get(wsId), target = normalizeUrl(url);
+    return this.agentOpen(ws, signal, label, (tile, live) => this.loadWeb(ws, tile, target, live));
+  }
+  async agentOpenApp(wsId, name, android, signal, label) {
     const ws = this.get(wsId);
-    const catalog = await this.apps();
+    check(signal);
+    const catalog = await interruptible(this.apps(), signal);
     const entry = findApp(catalog.apps, name, android);
     if (!entry) throw new Error(`没有找到应用「${name}」。用 tiles 的 apps 搜索准确名称。`);
-    const tile = this.emptyTile(ws) || this.addTile(wsId);
-    await this.waitFor(() => ws.rects.has(tile.id));
-    return this.launch(ws, tile, entry);
+    return this.agentOpen(ws, signal, label, (tile, live) => this.launch(ws, tile, entry, live));
   }
-  async agentOpenFile(wsId, rel, mode) {
+  async agentOpenFile(wsId, rel, mode, signal, label) {
     const ws = this.get(wsId);
     if (!ws.folder) throw new Error('这个工作区没有绑定文件夹。');
-    await ws.folder.openable(rel, mode);
-    const tile = this.emptyTile(ws) || this.addTile(wsId);
-    await this.waitFor(() => ws.rects.has(tile.id));
-    return this.openFile(ws, tile, rel, mode);
+    check(signal);
+    await interruptible(ws.folder.openable(rel, mode), signal);
+    return this.agentOpen(ws, signal, label, (tile, live) => this.openFile(ws, tile, rel, mode, live));
   }
   folderOf(wsId) { return this.get(wsId).folder; }
-  async agentClose(wsId, label) { const ws = this.get(wsId); await this.closeTile(wsId, this.tileByLabel(ws, label).id); }
-  async capture(wsId, label, max = 1400) {
+  async agentClose(wsId, label, signal, callerId) {
+    const tile = this.tileByLabel(this.get(wsId), label);
+    return this.withTileLock(wsId, label, signal, () => this.closeTile(wsId, tile.id, true, signal, callerId));
+  }
+  async capture(wsId, label, max = 1400, signal, region) {
     const ws = this.get(wsId);
     const tile = this.tileByLabel(ws, label);
+    check(signal, tile);
+    validateRegion(region);
     if (tile.kind === 'empty') throw new Error(`拼贴 ${tile.label} 还是空的。`);
     if (tile.status === 'launching') throw new Error(`拼贴 ${tile.label} 的应用还在启动。`);
     if (tile.view) {
-      await this.waitFor(() => Boolean(ws.rects.get(tile.id)), 1500);
-      const image = await tile.view.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
-      if (image.isEmpty()) throw new Error('页面还没有渲染出来，请稍后再看。');
+      // The compositor can still be preparing its first frame after did-stop-loading.
+      // Only retry the capture, never the preceding input.
+      let image;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const wc = await this.ready(tile, signal);
+        const revision = tile.revision;
+        const rect = cropRect(region, tile.view.getBounds());
+        try {
+          image = await interruptible(wc.capturePage(rect, { stayHidden: true, stayAwake: true }), signal);
+          check(signal, tile);
+          if (!image.isEmpty() && tile.status === 'ready' && tile.revision === revision) break;
+        } catch (error) {
+          check(signal, tile);
+          if (attempt === 3) throw error;
+        }
+        if (attempt === 3) throw new Error('网页画面仍在变化，请稍后重新观察。');
+        await sleep(100 * (attempt + 1), signal);
+      }
       const size = image.getSize();
       const scale = Math.min(1, max / Math.max(size.width, size.height));
-      const output = scale < 1 ? image.resize({ width: Math.round(size.width * scale), quality: 'good' }) : image;
+      const output = scale < 1 ? image.resize({ width: Math.max(1, Math.round(size.width * scale)), quality: 'good' }) : image;
       const { width, height } = output.getSize();
       return { tile, dataUrl: `data:image/jpeg;base64,${output.toJPEG(80).toString('base64')}`, width, height };
     }
     if (!tile.hwnd) throw new Error(`拼贴 ${tile.label} 没有可观察的内容。`);
+    const hwnd = tile.hwnd;
     return this.lock(async () => {
-      await this.reveal(ws, tile);
+      await this.reveal(ws, tile, signal);
+      check(signal, tile);
+      const revision = tile.revision;
+      if (tile.hwnd !== hwnd) throw new Error('目标窗口已更换。');
       const file = path.join(os.tmpdir(), `coco-shot-${randomUUID()}.jpg`);
       try {
-        const shot = await this.io.call('capture', { hwnd: tile.hwnd, max, path: file }, 20000);
-        return { tile, dataUrl: `data:image/jpeg;base64,${fs.readFileSync(file).toString('base64')}`, width: shot.width, height: shot.height };
+        const shot = await this.io.call('capture', { hwnd, pid: tile.pid, max, path: file, region }, 20000, signal);
+        const data = await fs.promises.readFile(file);
+        check(signal, tile);
+        if (tile.hwnd !== hwnd || revision !== tile.revision) throw new Error('目标窗口已变化，请重新观察。');
+        return { tile, dataUrl: `data:image/jpeg;base64,${data.toString('base64')}`, width: shot.width, height: shot.height };
       } finally { fs.rm(file, { force: true }, () => {}); }
-    });
+    }, signal);
   }
-  async input(wsId, label, args) {
+  async input(wsId, label, args, signal) {
     const ws = this.get(wsId);
     const tile = this.tileByLabel(ws, label);
-    if (tile.view) return this.webInput(tile, args);
+    signal = tileSignal(tile, signal);
+    check(signal, tile);
+    const revision = tile.revision;
+    if (tile.view) {
+      await this.ready(tile, signal);
+      check(signal, tile);
+      if (tile.revision !== revision) throw new Error('网页已变化，请重新观察。');
+      tile.revision++;
+      return this.webInput(tile, args, signal);
+    }
     if (!tile.hwnd) throw new Error(`拼贴 ${tile.label} 没有可操作的内容。`);
-    return this.lock(async () => { await this.reveal(ws, tile); await this.nativeInput(tile, args); });
-  }
-  nativeInput(tile, args) {
     const hwnd = tile.hwnd;
+    return this.lock(async () => {
+      check(signal, tile);
+      if (tile.revision !== revision || tile.hwnd !== hwnd) throw new Error('窗口已变化，请重新观察。');
+      await this.reveal(ws, tile, signal);
+      check(signal, tile);
+      if (tile.revision !== revision || tile.hwnd !== hwnd) throw new Error('窗口已变化，请重新观察。');
+      tile.revision++;
+      await this.nativeInput(tile, args, signal);
+    }, signal);
+  }
+  async nativeInput(tile, args, signal) {
+    const hwnd = tile.hwnd;
+    const dispatch = (action, data) => {
+      check(signal, tile);
+      if (tile.hwnd !== hwnd) throw new Error('目标窗口已更换。');
+      return this.io.call(action, { hwnd, pid: tile.pid, ...data }, 15000, signal);
+    };
     const amount = Math.max(-20, Math.min(20, Number(args.amount) || 3));
+    if (['click', 'double_click', 'right_click', 'move', 'drag'].includes(args.action)) {
+      point(args.x, 1001); point(args.y, 1001);
+      if (args.action === 'drag') { point(args.to_x, 1001); point(args.to_y, 1001); }
+    }
     switch (args.action) {
       case 'click': case 'double_click': case 'right_click':
-        return this.io.call('click', { hwnd, x: args.x, y: args.y, button: args.action === 'right_click' ? 'right' : 'left', count: args.action === 'double_click' ? 2 : 1 });
-      case 'move': return this.io.call('move', { hwnd, x: args.x, y: args.y });
-      case 'drag': return this.io.call('drag', { hwnd, x: args.x, y: args.y, toX: args.to_x, toY: args.to_y });
-      case 'scroll': return this.io.call('scroll', { hwnd, x: args.x ?? 500, y: args.y ?? 500, amount: Math.round(-120 * amount) });
+        return dispatch('click', { x: args.x, y: args.y, button: args.action === 'right_click' ? 'right' : 'left', count: args.action === 'double_click' ? 2 : 1 });
+      case 'move': return dispatch('move', { x: args.x, y: args.y });
+      case 'drag': return dispatch('drag', { x: args.x, y: args.y, toX: args.to_x, toY: args.to_y });
+      case 'scroll': return dispatch('scroll', { x: args.x ?? 500, y: args.y ?? 500, amount: Math.round(-120 * amount) });
       case 'type':
         if (typeof args.text !== 'string' || !args.text || args.text.length > 5000) throw new Error('输入内容需为 1–5000 字。');
-        return this.io.call('type', { hwnd, text: args.text }, 90000);
+        // Split by code point so stopping a long input never leaves half a surrogate pair.
+        for (const [index, text] of args.text.match(/[\s\S]{1,16}/gu).entries()) {
+          await dispatch('type', { text, continuation: index > 0 });
+        }
+        return;
       case 'key':
         if (!args.key) throw new Error('请指定按键。');
-        return this.io.call('key', { hwnd, key: String(args.key) });
+        return dispatch('key', { key: String(args.key) });
       default: throw new Error('未知的操作。');
     }
   }
-  webInput(tile, args) {
+  async webInput(tile, args, signal) {
     const wc = tile.view.webContents;
     const bounds = tile.view.getBounds();
     const at = (x, y) => ({ x: point(x, bounds.width), y: point(y, bounds.height) });
@@ -660,6 +1053,7 @@ class WorkspaceManager {
       }
       case 'type':
         if (typeof args.text !== 'string' || !args.text || args.text.length > 5000) throw new Error('输入内容需为 1–5000 字。');
+        await this.requireTextTarget(tile, signal);
         return wc.insertText(args.text);
       case 'key': return this.webKey(wc, String(args.key || ''));
       default: throw new Error('未知的操作。');
@@ -676,29 +1070,64 @@ class WorkspaceManager {
     if (char && !modifiers.some(m => ['control', 'alt', 'meta'].includes(m))) wc.sendInputEvent({ type: 'char', keyCode: char, modifiers });
     wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
   }
-  async web(wsId, label, args) {
+  async requireTextTarget(tile, signal, elementId = null) {
+    const revision = tile.revision;
+    const editable = await interruptible(tile.view.webContents.executeJavaScript(`(() => {
+      let el = document.activeElement;
+      while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+      if (!el || el.disabled || el.readOnly) return false;
+      if (${elementId} !== null && el.getAttribute('data-coco-id') !== '${elementId}') return false;
+      return el.isContentEditable || el.matches('textarea,iframe') ||
+        (el.matches('input') && /^(text|search|url|email|tel|password|number)$/.test(el.type));
+    })()`), signal);
+    check(signal, tile);
+    if (!editable || tile.revision !== revision) throw new Error('网页输入框未获得焦点，请重新观察并点击输入框。');
+  }
+  async web(wsId, label, args, signal) {
     const ws = this.get(wsId);
     const tile = this.tileByLabel(ws, label);
+    check(signal, tile);
     if (!tile.view) throw new Error(`拼贴 ${tile.label} 不是网页。`);
     const wc = tile.view.webContents;
+    const initial = tile.revision;
+    if (['read', 'click_element', 'fill'].includes(args.action)) {
+      await this.ready(tile, signal);
+      check(signal, tile);
+      if (args.action !== 'read' && tile.revision !== initial) throw new Error('网页已变化，请重新 read。');
+    }
     const element = () => {
       const id = Number(args.element);
       if (!Number.isInteger(id) || id < 0) throw new Error('请提供 read 结果中的元素编号。');
       return id;
     };
     switch (args.action) {
-      case 'navigate': await this.loadWeb(ws, tile, normalizeUrl(args.url)); return { url: wc.getURL(), title: wc.getTitle() };
-      case 'back': wc.navigationHistory.goBack(); await this.waitLoad(wc); return { url: wc.getURL(), title: wc.getTitle() };
-      case 'forward': wc.navigationHistory.goForward(); await this.waitLoad(wc); return { url: wc.getURL(), title: wc.getTitle() };
-      case 'reload': wc.reload(); await this.waitLoad(wc); return { url: wc.getURL(), title: wc.getTitle() };
-      case 'read': return wc.executeJavaScript(READ_PAGE, true);
+      case 'navigate':
+        await this.loadWeb(ws, tile, normalizeUrl(args.url), signal);
+        return { url: wc.getURL(), title: wc.getTitle() };
+      case 'back': case 'forward': case 'reload': {
+        if (args.action === 'back' && !wc.navigationHistory.canGoBack()) throw new Error('没有上一页。');
+        if (args.action === 'forward' && !wc.navigationHistory.canGoForward()) throw new Error('没有下一页。');
+        tile.revision++;
+        this.navigate(wsId, tile.id, args.action);
+        await sleep(120, signal);
+        await this.ready(tile, signal);
+        return { url: wc.getURL(), title: wc.getTitle() };
+      }
+      case 'read': return interruptible(wc.executeJavaScript(readPage(args.visibleOnly), true), signal);
       case 'click_element': {
         const id = element();
-        const center = await wc.executeJavaScript(`(() => { const el = document.querySelector('[data-coco-id="${id}"]'); if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`, true);
-        if (!center) throw new Error('元素不存在，请重新 read。');
-        await sleep(150);
+        const center = await interruptible(wc.executeJavaScript(`(() => {
+          const el = document.querySelector('[data-coco-id="${id}"]');
+          if (!el || el.disabled) return null;
+          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+          return el.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
+        })()`, true), signal);
+        check(signal, tile);
+        if (!center || tile.revision !== initial) throw new Error('元素不存在、已变化或被遮挡，请重新 read。');
         const zoom = wc.getZoomFactor();
         const p = { x: Math.round(center.x * zoom), y: Math.round(center.y * zoom) };
+        tile.revision++;
         wc.sendInputEvent({ type: 'mouseMove', ...p });
         wc.sendInputEvent({ type: 'mouseDown', ...p, button: 'left', clickCount: 1 });
         wc.sendInputEvent({ type: 'mouseUp', ...p, button: 'left', clickCount: 1 });
@@ -706,10 +1135,23 @@ class WorkspaceManager {
       }
       case 'fill': {
         const id = element();
-        if (typeof args.text !== 'string') throw new Error('请提供要填写的文字。');
-        const ok = await wc.executeJavaScript(`(() => { const el = document.querySelector('[data-coco-id="${id}"]'); if (!el) return false; el.scrollIntoView({ block: 'center' }); el.focus(); if (typeof el.select === 'function') el.select(); else document.execCommand('selectAll'); return true; })()`, true);
-        if (!ok) throw new Error('元素不存在，请重新 read。');
-        if (args.text) wc.insertText(args.text); else wc.sendInputEvent({ type: 'keyDown', keyCode: 'Delete' });
+        if (typeof args.text !== 'string' || args.text.length > 5000) throw new Error('请提供最多 5000 字的内容。');
+        const ok = await interruptible(wc.executeJavaScript(`(() => {
+          const el = document.querySelector('[data-coco-id="${id}"]');
+          if (!el || el.disabled || el.readOnly || (!el.matches('input,textarea') && !el.isContentEditable)) return false;
+          el.scrollIntoView({ block: 'center', behavior: 'instant' });
+          el.focus();
+          if (el !== document.activeElement) return false;
+          if (typeof el.select === 'function') el.select();
+          else document.execCommand('selectAll');
+          return true;
+        })()`, true), signal);
+        check(signal, tile);
+        if (!ok || tile.revision !== initial) throw new Error('元素不可编辑或已变化，请重新 read。');
+        await this.requireTextTarget(tile, signal, id);
+        tile.revision++;
+        if (args.text) await wc.insertText(args.text);
+        else this.webKey(wc, 'Delete');
         return { filled: id };
       }
       default: throw new Error('未知的网页操作。');
@@ -718,9 +1160,15 @@ class WorkspaceManager {
 
   // Embedded windows go back to the desktop with their original frame; closing the owner would destroy them.
   async dispose() {
+    this.disposing = true;
     clearInterval(this.timer);
     const releases = [];
-    for (const ws of this.workspaces.values()) for (const tile of ws.tiles.values()) if (tile.hwnd) releases.push(this.layoutHost.call('release', { hwnd: tile.hwnd }, 4000).catch(() => {}));
+    for (const hwnd of this.attaching || []) releases.push(this.layoutHost.call('release', { hwnd }, 4000).catch(() => {}));
+    for (const ws of this.workspaces.values()) for (const tile of ws.tiles.values()) {
+      tile.closed = true;
+      tile.lifetime.abort();
+      if (tile.hwnd) releases.push(this.layoutHost.call('release', { hwnd: tile.hwnd }, 4000).catch(() => {}));
+    }
     await Promise.race([Promise.allSettled(releases), sleep(5000)]);
     this.layoutHost.close();
     this.io.close();

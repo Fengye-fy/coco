@@ -7,6 +7,7 @@ import readline from 'node:readline';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { NativeHost } = require('../electron/native.cjs');
+await fs.mkdir(path.join(process.cwd(), 'artifacts'), { recursive: true });
 const directory = await fs.mkdtemp(path.join(process.cwd(), 'artifacts', 'input-'));
 const log = path.join(directory, 'events.txt');
 await fs.writeFile(log, '');
@@ -47,6 +48,11 @@ try {
   const shot = await io.call('capture', { hwnd: fixture.target, max: 1400, path: path.join(directory, 'clipped.jpg') });
   assert.equal(shot.width, 600, 'separate IO host sees the actual clipped width');
   assert.equal(shot.height, 400, 'separate IO host sees the actual clipped height');
+  const crop = await io.call('capture', {
+    hwnd: fixture.target, max: 1400, path: path.join(directory, 'crop.jpg'),
+    region: { x: 500, y: 250, width: 500, height: 500 },
+  });
+  assert.deepEqual([crop.width, crop.height], [300, 200], 'crop is normalized to the clipped tile');
   await io.call('click', { hwnd: fixture.target, x: 794, y: 24, button: 'left', count: 1 });
   await sleep(150);
   events = (await fs.readFile(log, 'utf8')).trim().split('\n').filter(line => line.startsWith('mouse|input-target|'));

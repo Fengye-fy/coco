@@ -17,5 +17,8 @@ export function load<T>(key: string, fallback: T): T {
   try { const raw = localStorage.getItem(`coco.${key}`); return raw === null ? fallback : JSON.parse(raw) as T; } catch { return fallback; }
 }
 export function save(key: string, value: unknown) {
-  try { localStorage.setItem(`coco.${key}`, JSON.stringify(value)); } catch { /* storage may be unavailable */ }
+  try { localStorage.setItem(`coco.${key}`, JSON.stringify(value)); return true; } catch { return false; }
+}
+export function removeSaved(key: string) {
+  try { localStorage.removeItem(`coco.${key}`); } catch { /* storage may be unavailable */ }
 }

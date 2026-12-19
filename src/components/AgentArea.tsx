@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { Columns2, Maximize2, Minimize2, Rows2, X } from 'lucide-react';
-import { api, isLive, unwrap } from '../api';
+import { api, isLive, load, save, unwrap } from '../api';
+import { validLayout } from '../session';
 import { compute, GAP, reconcile, resize, type Handle, type Layout } from '../layout';
 import type { Settings, SplitDir, Task, WorkspaceState } from '../types';
 import { AgentPanel } from './AgentPanel';
@@ -8,19 +9,26 @@ import { AgentPanel } from './AgentPanel';
 const MIN_WIDTH = 320, MIN_HEIGHT = 300;
 interface Props {
   ws: WorkspaceState; sessions: Record<string, Task[]>; settings: Settings; visible: boolean;
+  drafts: Record<string, string>; onDraft(id: string, text: string): void; onFocus(id: string): void;
   onSettings(): void; onWiden(width: number): void; notify(message: string, error?: boolean): void;
 }
 
-export function AgentArea({ ws, sessions, settings, visible, onSettings, onWiden, notify }: Props) {
+export function AgentArea({ ws, sessions, settings, visible, onSettings, onWiden, notify, drafts, onDraft, onFocus }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 380, height: 700 });
   // A scrollable canvas keeps explicit split directions and usable controls on small windows.
-  const [layout, setLayout] = useState<Layout>(() => reconcile([], ws.agents, { width: 100000, height: 100000 }));
+  const [layout, setLayout] = useState<Layout>(() => reconcile(
+    settings.restoreSession ? validLayout(load('agents.' + ws.id, [])) : [],
+    ws.agents, { width: 100000, height: 100000 },
+  ));
   const [focused, setFocused] = useState(ws.agents[0]?.id);
   const [zoomed, setZoomed] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [closing, setClosing] = useState<string[]>([]);
+
+  useEffect(() => { if (settings.restoreSession) save('agents.' + ws.id, layout); }, [layout, ws.id, settings.restoreSession]);
+  useEffect(() => { if (focused) onFocus(focused); }, [focused]);
 
   useEffect(() => {
     setLayout(prev => reconcile(prev, ws.agents, { width: 100000, height: 100000 }));
@@ -40,7 +48,7 @@ export function AgentArea({ ws, sessions, settings, visible, onSettings, onWiden
   }, [visible]);
   useEffect(() => {
     if (visible) canvas.current?.querySelector<HTMLElement>(`[data-agent-id="${focused}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [focused, visible, layout]);
+  }, [focused, visible, layout, zoomed, size.width, size.height]);
 
   const total = layout.reduce((n, col) => n + col.size, 0) || 1;
   const width = zoomed ? size.width : Math.max(size.width, ...layout.map(col => Math.ceil(MIN_WIDTH * total / col.size + GAP * (layout.length - 1))));
@@ -64,7 +72,7 @@ export function AgentArea({ ws, sessions, settings, visible, onSettings, onWiden
   async function close(id: string) {
     if (closing.includes(id)) return;
     const name = ws.agents.find(agent => agent.id === id)?.name;
-    if (isLive(sessions[id]?.at(-1)) && !window.confirm(`关闭「${name}」并停止它的任务？`)) return;
+    if ((isLive(sessions[id]?.at(-1)) || drafts[id]?.trim()) && !window.confirm(`关闭「${name}」？这个分身会停止任务并清除队列和草稿。`)) return;
     setClosing(prev => [...prev, id]);
     try { await unwrap(api().closeAgent(ws.id, id)); }
     catch (error) { notify((error as Error).message, true); }
@@ -100,6 +108,7 @@ export function AgentArea({ ws, sessions, settings, visible, onSettings, onWiden
           style={{ left: box.x, top: box.y, width: box.width, height: box.height, display: zoomed && zoomed !== agent.id ? 'none' : undefined }}
           onPointerDownCapture={() => setFocused(agent.id)} onFocusCapture={() => setFocused(agent.id)}>
           <AgentPanel ws={ws} agent={agent} tasks={sessions[agent.id] || []} settings={settings} onSettings={onSettings} notify={notify}
+            draft={drafts[agent.id] || ''} onDraft={text => onDraft(agent.id, text)}
             focused={visible && focused === agent.id && (!zoomed || zoomed === agent.id)} workspaceBusy={workspaceBusy}
             controls={<>
               <button className="tile-btn" title="向右拆分" aria-label="向右拆分 Agent" disabled={adding || ws.agents.length >= 12} onClick={() => add(agent.id, 'right')}><Columns2 size={14} /></button>

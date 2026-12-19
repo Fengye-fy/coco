@@ -1,3 +1,4 @@
+import { waitForTile } from './tile-ready.mjs';
 // End-to-end check with a local mock model: a web tile and an embedded Notepad tile, driven only through coco's tools.
 import { _electron as electron } from 'playwright-core';
 import electronPath from 'electron';
@@ -5,7 +6,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 
 const root = process.cwd();
 const artifacts = path.join(root, 'artifacts');
@@ -36,14 +38,31 @@ const server = http.createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
 const outputs = () => requests.flatMap(r => r.input).filter(item => item.type === 'function_call_output').map(item => item.output);
-const images = () => requests.flatMap(r => r.input).filter(item => Array.isArray(item.content)).flatMap(item => item.content).filter(part => part.type === 'input_image').length;
+const images = request => request.input.filter(item => Array.isArray(item.content)).flatMap(item => item.content).filter(part => part.type === 'input_image').length;
 
-function captureWindow(bounds, file) {
-  const ps = `Add-Type -AssemblyName System.Drawing; Add-Type 'using System.Runtime.InteropServices; public static class D { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'; [D]::SetProcessDPIAware() | Out-Null; $b = New-Object System.Drawing.Bitmap ${bounds.width}, ${bounds.height}; $g = [System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(${bounds.x}, ${bounds.y}, 0, 0, $b.Size); $b.Save('${file.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)`;
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true });
+// Run native input only against this test's own WinForms window. A new Notepad
+// window can restore personal tabs, so it is unsuitable for destructive key tests.
+let app, page, fixtureProcess;
+const inputLog = path.join(directory, 'input.log');
+async function openFixture() {
+  await fs.writeFile(inputLog, '');
+  fixtureProcess = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'scripts/fixtures/native-input.ps1')], {
+    windowsHide: true, env: { ...process.env, COCO_SMOKE_TARGET_ONLY: '1', COCO_INPUT_FIXTURE_LOG: inputLog }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  fixtureProcess.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-2000); });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Fixture timeout. ' + stderr)), 15000);
+    fixtureProcess.once('error', reject);
+    fixtureProcess.once('exit', () => { clearTimeout(timer); reject(new Error('Fixture exited. ' + stderr)); });
+    createInterface({ input: fixtureProcess.stdout }).on('line', line => {
+      try {
+        const result = JSON.parse(line);
+        if (result.target) { clearTimeout(timer); resolve(result.target); }
+      } catch { /* Wait for the fixture JSON. */ }
+    });
+  });
 }
-
-let app, page;
 const errors = [];
 const env = { ...process.env, COCO_USER_DATA: path.join(directory, 'user-data') };
 delete env.ELECTRON_RUN_AS_NODE;
@@ -53,7 +72,12 @@ try {
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await page.getByText('在右边的工作区里，我替你动手。').waitFor();
-  await app.evaluate(({ BrowserWindow }) => { const win = BrowserWindow.getAllWindows()[0]; win.setBounds({ x: 60, y: 40, width: 1480, height: 900 }); win.show(); win.focus(); });
+  await app.evaluate(({ BrowserWindow, screen }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    const { x, y, width, height } = screen.getPrimaryDisplay().workArea;
+    win.setBounds({ x, y, width: Math.min(width, 1480), height: Math.min(height, 900) });
+    win.show(); win.focus();
+  });
 
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.getByLabel('API 地址').fill(`${origin}/v1`);
@@ -73,15 +97,16 @@ try {
   await page.getByLabel('网址').press('Enter');
   await page.locator('.tile .url').waitFor();
   await page.waitForFunction(() => document.querySelector('.tile .url')?.value.includes('127.0.0.1'));
+  await waitForTile(page, null, tile => tile.url.startsWith(origin) && tile.title === 'coco fixture');
   console.log('PASS: launcher opens a web tile');
 
   script = [
-    ['look', {}],
+    ['look', { mode: 'image' }],
     ['act', { tile: 'A', action: 'click', x: 500, y: 180 }],
-    ['act', { tile: 'A', action: 'type', text: 'coco 视觉验证' }],
+    ['act', { tile: 'A', action: 'type', observe: 'image', text: 'coco 视觉验证' }],
     ['web', { tile: 'A', action: 'read' }],
     ['web', { tile: 'A', action: 'click_element', element: 1 }],
-    ['act', { tile: 'A', action: 'scroll', amount: 3 }],
+    ['act', { tile: 'A', action: 'scroll', amount: 3, observe: 'image' }],
     ['request_user_input', { question: '继续吗？' }],
     '网页拼贴验证完成。',
   ];
@@ -99,21 +124,23 @@ try {
   assert.ok(pageState.scroll > 0, 'scrolling down moves the page down');
   assert.ok(outputs().some(text => text.includes('"tag":"button"') && text.includes('保存')));
   assert.ok(outputs().includes('继续'));
-  assert.ok(images() >= 5, 'look and every action send screenshots');
+  const webRequests = requests.filter(r => r.tools);
+  assert.deepEqual(webRequests.map(images), [0, 1, 0, 1, 0, 0, 1, 0], 'only explicit images, never replayed');
+  assert.match(webRequests[2].input.at(-1).output, /#1 button 保存/);
+  assert.match(webRequests[5].input.at(-1).output, /coco 视觉验证/);
   assert.ok(await page.locator('.shot').count() >= 3, 'thumbnails show in the agent panel');
   console.log('PASS: agent sees the web tile, clicks, types Chinese, reads, clicks an element, scrolls, asks the user');
 
-  if (process.platform === 'win32') {
+  if (process.platform === 'win32' && !process.argv.includes('--web-only')) {
     const wsId = await page.evaluate(async () => (await window.coco.bootstrap()).data.activeId);
-    const apps = await page.evaluate(async () => (await window.coco.apps()).data);
-    const notepad = apps.find(item => item.id === 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App') || apps.find(item => /^notepad$|^记事本$/i.test(item.name));
-    assert.ok(notepad, 'Notepad is in the Start menu catalog');
+    const target = await openFixture();
     const tileId = await page.evaluate(async id => (await window.coco.addTile(id, { dir: 'right' })).data, wsId);
-    const opened = await page.evaluate(async ([id, tile, target]) => window.coco.openTile(id, tile, target), [wsId, tileId, { kind: 'app', id: notepad.id, name: notepad.name, android: false }]);
+    const opened = await page.evaluate(async ([id, tile, target]) => window.coco.openTile(id, tile, target), [wsId, tileId, { kind: 'window', hwnd: target }]);
     assert.ok(opened.ok, opened.error);
-    await page.waitForFunction(async ([id, tile]) => (await window.coco.bootstrap()).data.workspaces.find(w => w.id === id).tiles.find(t => t.id === tile)?.status === 'ready', [wsId, tileId], { timeout: 30000 });
+    await waitForTile(page, wsId, t => t.id === tileId, 30000);
     const body = await page.evaluate(id => { const el = [...document.querySelectorAll('.tile')].find(t => t.querySelector('.tile-label')?.textContent === 'B'); const r = el.querySelector('.tile-body').getBoundingClientRect(); return { width: r.width * devicePixelRatio, height: r.height * devicePixelRatio }; }, tileId);
     script = [
+      ['look', { tile: 'B', mode: 'image' }],
       ['look', { tile: 'B' }],
       ['act', { tile: 'B', action: 'click', x: 500, y: 500 }],
       ['act', { tile: 'B', action: 'type', text: 'coco 原生输入' }],
@@ -123,28 +150,32 @@ try {
     await page.getByLabel('给 coco 的消息').fill('SMOKE：验证原生拼贴');
     await page.getByLabel('给 coco 的消息').press('Enter');
     await page.getByText('原生拼贴验证完成。').waitFor({ timeout: 60000 });
+    const ocr = requests.find(r => r.input.at(-1)?.output?.includes('B (app)') && r.input.at(-1).output.includes(' OCR '));
+    assert.ok(ocr, JSON.stringify(outputs().slice(-6)));
+    assert.match(ocr.input.at(-1).output, /\d+,\d+ .*保存文件.*823/);
+    assert.equal(images(ocr), 0);
+    console.log('PASS: desktop OCR returned Chinese, digits and full-tile coordinates with no image payload');
     const look = outputs().find(text => text.startsWith('Screenshot of B'));
     const [w, h] = look.match(/(\d+)×(\d+)/).slice(1).map(Number);
     assert.ok(Math.abs(w - body.width) <= 3 && Math.abs(h - body.height) <= 3, `window ${w}×${h} fills the tile body ${body.width}×${body.height}`);
-    await page.waitForFunction(async ([id, tile]) => (await window.coco.bootstrap()).data.workspaces.find(w => w.id === id).tiles.find(t => t.id === tile)?.title.includes('coco 原生输入'), [wsId, tileId], { timeout: 10000 });
-    const bounds = await app.evaluate(({ BrowserWindow, screen }) => { const win = BrowserWindow.getAllWindows()[0]; return screen.dipToScreenRect(win, win.getBounds()); });
-    captureWindow(bounds, path.join(artifacts, 'coco-window.png'));
-    script = [['act', { tile: 'B', action: 'key', key: 'DELETE' }], '已清空。'];
-    await page.getByLabel('给 coco 的消息').fill('清空记事本');
-    await page.getByLabel('给 coco 的消息').press('Enter');
-    await page.getByText('已清空。').waitFor({ timeout: 30000 });
+    const log = await fs.readFile(inputLog, 'utf8');
+    const typed = log.split('\n').filter(row => row.startsWith('key|input-target|')).map(row => row.split('|')[2].trimEnd() || ' ').join('');
+    assert.ok(typed.includes('coco 原生输入'), 'Expected Chinese text on the dedicated input target');
+    assert.ok(log.includes('mouse|input-target|'));
+    assert.ok(!outputs().some(text => text.includes('"error"')), 'no tool errors');
     await page.evaluate(async ([id, tile]) => window.coco.closeTile(id, tile), [wsId, tileId]);
-    console.log('PASS: Notepad embedded in tile B, placed to the pixel, captured, clicked, typed Chinese, closed');
+    console.log('PASS: Dedicated Windows fixture embedded in tile B, placed to the pixel, captured, clicked, typed Chinese, closed');
   }
 
-  await page.screenshot({ path: path.join(artifacts, 'coco-renderer.png') });
+  await page.screenshot({ path: path.join(directory, 'coco-renderer.png') });
   assert.deepEqual(errors, []);
-  console.log(`PASS: no renderer errors. Screenshots in ${artifacts}`);
+  console.log(`PASS: no renderer errors. Screenshots in ${directory}`);
 } catch (error) {
-  if (page && !page.isClosed()) await page.screenshot({ path: path.join(artifacts, 'smoke-failure.png') }).catch(() => {});
+  if (page && !page.isClosed()) await page.screenshot({ path: path.join(directory, 'smoke-failure.png') }).catch(() => {});
   console.error('Model requests:', requests.length, 'Last outputs:', outputs().slice(-4));
   throw error;
 } finally {
   await app?.close();
+  fixtureProcess?.kill();
   await new Promise(resolve => server.close(resolve));
 }

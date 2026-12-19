@@ -68,7 +68,7 @@ try {
   await page.getByLabel('网址').press('Enter');
   await page.locator('.tile .url').waitFor();
 
-  script = [plan('in_progress'), ['wait', { tile: 'A', reason: '等待视频播放结束' }], 'offline', ['look', { tile: 'A' }], plan('completed'), '分钟观察与重连验证完成。'];
+  script = [plan('in_progress'), ['wait', { tile: 'A', observe: 'image', reason: '等待视频播放结束' }], 'offline', ['look', { tile: 'A' }], plan('completed'), '分钟观察与重连验证完成。'];
   await page.getByLabel('给 coco 的消息').fill('等待 A 的视频结束，每分钟观察一次。');
   await page.getByLabel('给 coco 的消息').press('Enter');
   await page.locator('.task-activity.waiting').waitFor();

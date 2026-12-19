@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 
+await fs.mkdir(path.join(process.cwd(), 'artifacts'), { recursive: true });
 const directory = await fs.mkdtemp(path.join(process.cwd(), 'artifacts', 'dev-'));
 const server = await createServer({ server: { port: 5173 } });
 let app;

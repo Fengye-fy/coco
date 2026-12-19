@@ -40,6 +40,7 @@ const notepadWindows = () => JSON.parse(execFileSync('powershell.exe', ['-NoProf
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const near = (a, b) => ['x', 'y', 'w', 'h'].every(k => Math.abs(a[k] - b[k]) <= 2);
 
+await fs.mkdir(path.join(process.cwd(), 'artifacts'), { recursive: true });
 const directory = await fs.mkdtemp(path.join(process.cwd(), 'artifacts', 'native-'));
 const env = { ...process.env, COCO_USER_DATA: directory };
 delete env.ELECTRON_RUN_AS_NODE;
@@ -98,4 +99,4 @@ const released = notepadWindows().find(w => w.hwnd === embedded?.hwnd);
 assert.ok(released && released.owner === '0' && released.caption && released.visible, `returned to the desktop with its frame: ${JSON.stringify(released)}`);
 console.log('PASS: on exit the window goes back to the desktop with its title bar');
 // Close only the Notepad window this test opened; it holds no text.
-for (const w of notepadWindows()) if (!before.has(w.hwnd)) execFileSync('powershell.exe', ['-NoProfile', '-Command', `Add-Type 'using System; using System.Runtime.InteropServices; public static class C { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }'; [C]::PostMessage([IntPtr]${w.hwnd}, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null`], { windowsHide: true });
+for (const w of notepadWindows()) if (w.hwnd === embedded.hwnd && !before.has(w.hwnd)) execFileSync('powershell.exe', ['-NoProfile', '-Command', `Add-Type 'using System; using System.Runtime.InteropServices; public static class C { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); }'; [C]::PostMessage([IntPtr]${w.hwnd}, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null`], { windowsHide: true });

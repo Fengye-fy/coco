@@ -23,6 +23,13 @@ public class InputFixture : Form {
         if (m.Msg == 0x21) { m.Result = new IntPtr(2); return; }
         base.WndProc(ref m);
     }
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        if (Environment.GetEnvironmentVariable("COCO_SMOKE_TARGET_ONLY") != "1") return;
+        using (var font = new Font("Microsoft YaHei", 22)) {
+            e.Graphics.DrawString("\u4fdd\u5b58\u6587\u4ef6  Test 823", font, Brushes.Black, 20, 65);
+        }
+    }
     protected override void OnMouseDown(MouseEventArgs e) { press.Restart(); base.OnMouseDown(e); }
     protected override void OnMouseUp(MouseEventArgs e) {
         // Model a remote UI which needs a press to survive at least one frame.
@@ -35,6 +42,16 @@ public class InputFixture : Form {
 }
 '@
 [InputFixture]::Init()
+if ($env:COCO_SMOKE_TARGET_ONLY -eq '1') {
+    $target = New-Object InputFixture('input-target', 120, 160, 450, 400)
+    # Keep only this disposable input target visible during the end-to-end check.
+    $target.TopMost = $true
+    $target.Show()
+    [Console]::Out.WriteLine((@{ target = $target.Handle.ToInt64().ToString() } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+    [System.Windows.Forms.Application]::Run($target)
+    exit
+}
 $owner = New-Object InputFixture('input-owner', 40, 80, 1100, 850)
 $target = New-Object InputFixture('input-target', 120, 160, 900, 700)
 $other = New-Object InputFixture('input-other', 1140, 160, 160, 160)

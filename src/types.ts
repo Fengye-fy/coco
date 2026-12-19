@@ -13,10 +13,25 @@ export interface TileState {
   canForward: boolean;
   hint?: { near?: string | null; dir: SplitDir };
 }
-export interface AgentState { id: string; name: string; hint?: { near?: string | null; dir: SplitDir } }
+export interface AgentState {
+  id: string;
+  name: string;
+  hint?: { near?: string | null; dir: SplitDir };
+  profileId: string;
+  tileLabel: string;
+  queue?: { id: string; prompt: string }[];
+}
 export interface WorkspaceState { id: string; name: string; folder: string | null; agents: AgentState[]; tiles: TileState[] }
 export interface FolderFile { name: string; path: string }
-export interface Settings { baseUrl: string; model: string; maxSteps: number; requestTimeout: number; observationInterval: number; reconnectAttempts: number; hasApiKey: boolean; encryptionAvailable: boolean }
+export interface Profile {
+  id: string; name: string; baseUrl: string; model: string;
+  hasApiKey: boolean; inputPrice: number; outputPrice: number;
+}
+export interface Settings extends Omit<Profile, 'id' | 'name'> {
+  profileId: string; profileName: string; profiles: Profile[];
+  maxSteps: number; requestTimeout: number; observationInterval: number; reconnectAttempts: number;
+  encryptionAvailable: boolean; historyDays: number; smartWait: boolean; restoreSession: boolean;
+}
 export interface SettingsInput extends Settings { apiKey?: string; clearApiKey?: boolean }
 export type TaskStatus = 'running' | 'paused' | 'waiting_input' | 'stopping' | 'completed' | 'failed' | 'stopped' | 'limited' | 'interrupted';
 export interface TaskEvent { id: string; at: string; kind: string; title: string; detail: string; image?: string }
@@ -33,6 +48,7 @@ export interface Task {
   model: string;
   steps: number;
   toolCalls: number;
+  usage?: { inputTokens: number; outputTokens: number; screenshots: number; textReads?: number; elapsedMs: number; estimatedCost?: number };
   plan?: PlanStep[];
   planNote?: string;
   activity?: TaskActivity;
@@ -47,22 +63,30 @@ export interface AppEntry { name: string; id: string; android: boolean }
 export interface DesktopWindow { hwnd: string; title: string; process: string }
 export interface Rect { x: number; y: number; width: number; height: number }
 export type OpenTarget = { kind: 'web'; url: string } | { kind: 'app'; id: string; name: string; android: boolean } | { kind: 'window'; hwnd: string } | { kind: 'file'; path: string };
-export interface Bootstrap { settings: Settings; version: string; workspaces: WorkspaceState[]; activeId: string; sessions: Record<string, Task[]> }
+export interface Bootstrap { settings: Settings; version: string; workspaces: WorkspaceState[]; activeId: string; sessions: Record<string, Task[]>; drafts: Record<string, string> }
 export interface ConnectionResult { message: string; latency: number; vision: boolean }
 export type CocoEvent =
   | { type: 'workspaces'; workspaces: WorkspaceState[] }
   | { type: 'task'; wsId: string; agentId?: string; task: Task; event?: TaskEvent }
   | { type: 'agent-reset'; wsId: string; agentId: string }
+  | { type: 'settings'; settings: Settings }
+  | { type: 'sessions-cleared'; agentIds: string[] }
+  | { type: 'history-removed'; ids: string[] }
   | { type: 'reveal'; wsId: string; tileId: string }
   | { type: 'focus'; wsId: string; tileId: string }
   | { type: 'notice'; message: string; error?: boolean };
 export type Result<T> = { ok: true; data: T } | { ok: false; error: string };
 export interface CocoAPI {
   bootstrap(): Promise<Result<Bootstrap>>;
+  getSettings(profileId: string): Promise<Result<Settings>>;
+  removeProfile(profileId: string): Promise<Result<Settings>>;
   saveSettings(input: SettingsInput): Promise<Result<Settings>>;
   testConnection(input: SettingsInput, vision: boolean): Promise<Result<ConnectionResult>>;
   historyList(): Promise<Result<Task[]>>;
   historyGet(id: string): Promise<Result<Task | null>>;
+  deleteHistory(id: string): Promise<Result<void>>;
+  clearHistory(): Promise<Result<void>>;
+  exportHistory(id?: string): Promise<Result<string | null>>;
   createWorkspace(): Promise<Result<string>>;
   closeWorkspace(id: string): Promise<Result<string>>;
   renameWorkspace(id: string, name: string): Promise<Result<void>>;
@@ -81,6 +105,10 @@ export interface CocoAPI {
   windows(): Promise<Result<DesktopWindow[]>>;
   addAgent(wsId: string, hint?: { near?: string | null; dir?: SplitDir }): Promise<Result<string>>;
   closeAgent(wsId: string, agentId: string): Promise<Result<void>>;
+  configureAgent(wsId: string, agentId: string, input: Pick<AgentState, 'tileLabel' | 'profileId'>): Promise<Result<void>>;
+  saveDraft(agentId: string, text: string): Promise<Result<void>>;
+  enqueueTask(wsId: string, agentId: string, prompt: string): Promise<Result<void>>;
+  cancelQueuedTask(wsId: string, agentId: string, id: string): Promise<Result<void>>;
   send(wsId: string, text: string, agentId?: string): Promise<Result<Task>>;
   pause(wsId: string, agentId?: string): Promise<Result<Task>>;
   resume(wsId: string, agentId?: string): Promise<Result<Task>>;

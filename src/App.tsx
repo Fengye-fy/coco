@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { CircleAlert, CircleCheck, History, LoaderCircle, Minus, Plus, Settings2, Square, X } from 'lucide-react';
-import { api, isLive, load, save, unwrap } from './api';
+import { api, isLive, load, removeSaved, save, unwrap } from './api';
+import { boundSession, mergeTask, retainKeys, validLayout } from './session';
 import { compute, reconcile, resize, type Handle, type Layout } from './layout';
-import type { CocoEvent, OpenTarget, Rect, Settings, SettingsInput, SplitDir, Task, TaskEvent, WorkspaceState } from './types';
+import type { CocoEvent, OpenTarget, Rect, Settings, SplitDir, Task, WorkspaceState } from './types';
 import { AgentArea } from './components/AgentArea';
 import { HistoryPanel, SettingsPanel } from './components/SidePanels';
 import { bodyRect, TileArea } from './components/TileArea';
@@ -10,18 +11,12 @@ import { bodyRect, TileArea } from './components/TileArea';
 type Panel = 'agent' | 'settings' | 'history';
 const SIDE_MIN = 320;
 
-function mergeTask(list: Task[] = [], task: Task, event?: TaskEvent): Task[] {
-  const index = list.findIndex(item => item.id === task.id);
-  const events = index >= 0 ? list[index].events : [];
-  const merged = { ...task, events: event && !events.some(e => e.id === event.id) ? [...events, event].slice(-400) : events };
-  return index >= 0 ? list.map((item, i) => i === index ? merged : item) : [...list, merged].slice(-30);
-}
-
 export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceState[]>([]);
   const [activeId, setActiveId] = useState('');
   const [sessions, setSessions] = useState<Record<string, Task[]>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [layouts, setLayouts] = useState<Record<string, Layout>>({});
   const [focus, setFocus] = useState<Record<string, string>>({});
   const [zoom, setZoom] = useState<Record<string, string | null>>({});
@@ -33,6 +28,8 @@ export default function App() {
   const [renaming, setRenaming] = useState<string | null>(null);
   const tilesRef = useRef<HTMLDivElement>(null);
   const sent = useRef(new Map<string, string>());
+  const focusedAgents = useRef(new Map<string, string>());
+  const draftError = useRef(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const notify = useCallback((message: string, error = false) => {
@@ -46,15 +43,27 @@ export default function App() {
     let disposed = false;
     const unsubscribe = window.coco.onEvent((event: CocoEvent) => {
       if (event.type === 'workspaces') setWorkspaces(event.workspaces);
+      else if (event.type === 'settings') setSettings(event.settings);
+      else if (event.type === 'history-removed') removeTasks(event.ids);
+      else if (event.type === 'sessions-cleared' || event.type === 'agent-reset') {
+        const cleared = new Set(event.type === 'agent-reset' ? [event.agentId] : event.agentIds);
+        setSessions(prev => retainKeys(prev, new Set(Object.keys(prev).filter(id => !cleared.has(id)))));
+        setDrafts(prev => retainKeys(prev, new Set(Object.keys(prev).filter(id => !cleared.has(id)))));
+      }
       else if (event.type === 'task') { const id = event.agentId || event.wsId; setSessions(prev => ({ ...prev, [id]: mergeTask(prev[id], event.task, event.event) })); }
-      else if (event.type === 'agent-reset') setSessions(prev => ({ ...prev, [event.agentId]: [] }));
       else if (event.type === 'reveal') { setActiveId(event.wsId); setZoom(prev => ({ ...prev, [event.wsId]: null })); }
       else if (event.type === 'focus') setFocus(prev => ({ ...prev, [event.wsId]: event.tileId }));
       else notify(event.message, Boolean(event.error));
     });
     unwrap(window.coco.bootstrap()).then(data => {
       if (disposed) return;
-      setSettings(data.settings); setWorkspaces(data.workspaces); setActiveId(data.activeId); setSessions(data.sessions);
+      setSettings(data.settings); setWorkspaces(data.workspaces); setActiveId(data.activeId);
+      setSessions(Object.fromEntries(Object.entries(data.sessions).map(([id, tasks]) => [id, boundSession(tasks)])));
+      if (data.settings.restoreSession) {
+        setDrafts(data.drafts || {});
+        const saved = load<Record<string, unknown>>('tiles', {});
+        setLayouts(Object.fromEntries(data.workspaces.map(ws => [ws.id, validLayout(saved?.[ws.id])])));
+      }
     }).catch(error => { if (!disposed) setBootError((error as Error).message); });
     return () => { disposed = true; unsubscribe(); };
   }, [notify]);
@@ -64,6 +73,32 @@ export default function App() {
     if (workspaces.length && !workspaces.some(ws => ws.id === activeId)) setActiveId(workspaces[0].id);
   }, [workspaces, activeId]);
   useEffect(() => { if (activeId) api().activateWorkspace(activeId); }, [activeId]);
+
+  const membership = workspaces.map(ws => [ws.id, ...ws.agents.map(a => a.id)].join(',')).join('|');
+  useEffect(() => {
+    if (!settings) return;
+    const workspaceIds = new Set(workspaces.map(ws => ws.id));
+    const agentIds = new Set(workspaces.flatMap(ws => ws.agents.map(agent => agent.id)));
+    setSessions(prev => retainKeys(prev, agentIds));
+    setDrafts(prev => retainKeys(prev, agentIds));
+    setFocus(prev => retainKeys(prev, workspaceIds));
+    setZoom(prev => retainKeys(prev, workspaceIds));
+    for (const cache of [sent.current, focusedAgents.current]) {
+      for (const id of cache.keys()) if (!workspaceIds.has(id)) cache.delete(id);
+    }
+    const saved = load<string[]>('workspaceIds', []);
+    if (Array.isArray(saved)) for (const id of saved) {
+      if (!settings.restoreSession || !workspaceIds.has(id)) removeSaved('agents.' + id);
+    }
+    if (settings.restoreSession) save('workspaceIds', [...workspaceIds]);
+    else removeSaved('workspaceIds');
+  }, [membership, settings?.restoreSession]);
+
+  useEffect(() => {
+    if (!settings) return;
+    if (settings.restoreSession) save('tiles', layouts);
+    else removeSaved('tiles');
+  }, [layouts, settings?.restoreSession]);
 
   const active = workspaces.find(ws => ws.id === activeId);
   const stageReady = Boolean(active && layouts[active.id] && settings);
@@ -113,7 +148,31 @@ export default function App() {
     try { return await work(); } catch (error) { notify((error as Error).message, true); }
   }, [notify]);
 
-  const anyLive =Object.values(sessions).some(list => isLive(list.at(-1)));
+  const anyLive = Object.values(sessions).some(list => isLive(list.at(-1)));
+
+  function updateDraft(id: string, text: string) {
+    setDrafts(prev => ({ ...prev, [id]: text }));
+    if (settings?.restoreSession) void unwrap(api().saveDraft(id, text)).catch(error => {
+      if (!draftError.current) notify('草稿无法在重启后恢复。' + error.message, true);
+      draftError.current = true;
+    });
+  }
+
+  function reusePrompt(prompt: string) {
+    if (!active) return;
+    const agent = active.agents.find(a => a.id === focusedAgents.current.get(active.id)) || active.agents[0];
+    if (!agent) return;
+    if (sessions[agent.id]?.at(-1)?.status === 'waiting_input') { notify('当前分身正在等待回答，请先回答或切换分身。', true); return; }
+    if (drafts[agent.id]?.trim() && !window.confirm('用这条任务替换当前草稿？')) return;
+    updateDraft(agent.id, prompt);
+    setPanel('agent');
+    notify('任务已填入「' + active.name + ' · ' + agent.name + '」，请检查后发送。');
+  }
+
+  function removeTasks(ids: string[]) {
+    const removed = new Set(ids);
+    setSessions(prev => Object.fromEntries(Object.entries(prev).map(([id, tasks]) => [id, tasks.filter(t => !removed.has(t.id))])));
+  }
 
   useEffect(() => {
     const clamp = () => setSide(prev => Math.min(Math.max(prev, SIDE_MIN), Math.max(SIDE_MIN, window.innerWidth - 520)));
@@ -123,8 +182,8 @@ export default function App() {
 
   async function newWorkspace() { const id = await run(() => unwrap(api().createWorkspace())); if (id) { setActiveId(id); setPanel('agent'); } }
   async function closeWorkspace(ws: WorkspaceState) {
-    const busy = ws.tiles.some(tile => tile.kind !== 'empty') || ws.agents.some(agent => isLive(sessions[agent.id]?.at(-1)));
-    if (busy && !window.confirm(`关闭「${ws.name}」？其中的网页和应用会一起关闭。`)) return;
+    const busy = ws.tiles.some(tile => tile.kind !== 'empty') || ws.agents.some(agent => isLive(sessions[agent.id]?.at(-1)) || drafts[agent.id]?.trim());
+    if (busy && !window.confirm(`关闭「${ws.name}」？其中的网页和应用会一起关闭，排队任务和草稿会清除。`)) return;
     const next = await run(() => unwrap(api().closeWorkspace(ws.id)));
     if (next) setActiveId(next);
   }
@@ -136,7 +195,12 @@ export default function App() {
   async function closeTile(tileId: string) {
     if (!active) return;
     const tile = active.tiles.find(t => t.id === tileId);
-    if (tile && (tile.kind === 'app' || tile.kind === 'android') && tile.status === 'ready' && !window.confirm(`关闭「${tile.title}」？应用可能会提示保存。`)) return;
+    if (!tile) return;
+    const bound = active.agents.filter(agent => agent.tileLabel === tile.label);
+    if (bound.length && tile.kind === 'empty') { notify('请先在分身中解除拼贴分配。'); return; }
+    if (bound.some(agent => isLive(sessions[agent.id]?.at(-1)))) {
+      if (!window.confirm(`关闭「${tile.title}」并停止已分配分身的任务？将保留空拼贴 ${tile.label}。`)) return;
+    } else if ((tile.kind === 'app' || tile.kind === 'android') && tile.status === 'ready' && !window.confirm(`关闭「${tile.title}」？应用可能会提示保存。`)) return;
     if (zoom[active.id] === tileId) setZoom(prev => ({ ...prev, [active.id]: null }));
     await run(() => unwrap(api().closeTile(active.id, tileId)));
   }
@@ -146,7 +210,6 @@ export default function App() {
     api().focusTile(active.id, tileId);
   }
   async function openTile(tileId: string, target: OpenTarget) { if (active) await run(() => unwrap(api().openTile(active.id, tileId, target))); }
-  async function saveSettings(input: SettingsInput) { setSettings(await unwrap(api().saveSettings(input))); }
 
   useEffect(() => {
     const keys = (event: KeyboardEvent) => {
@@ -164,9 +227,10 @@ export default function App() {
     const start = event.clientX, from = side;
     let width = from;
     const move = (e: PointerEvent) => { width = Math.min(Math.max(from + e.clientX - start, SIDE_MIN), Math.max(SIDE_MIN, window.innerWidth - 520)); setSide(width); };
-    const end = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', end); save('side', width); };
+    const end = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', end); el.removeEventListener('pointercancel', end); save('side', width); };
     el.addEventListener('pointermove', move);
     el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
   }
 
   return <div className="app">
@@ -206,10 +270,11 @@ export default function App() {
         {!settings && !bootError && <div className="side-msg"><LoaderCircle size={16} className="spin" />正在准备…</div>}
         {settings && workspaces.map(ws => <div key={ws.id} className="agent-workspace" hidden={panel !== 'agent' || ws.id !== activeId}>
           <AgentArea ws={ws} sessions={sessions} settings={settings} visible={panel === 'agent' && ws.id === activeId} onSettings={() => setPanel('settings')} notify={notify}
+            drafts={drafts} onDraft={updateDraft} onFocus={id => focusedAgents.current.set(ws.id, id)}
             onWiden={width => setSide(prev => { const next = Math.min(Math.max(prev, width), Math.max(SIDE_MIN, window.innerWidth - 520)); save('side', next); return next; })} />
         </div>)}
-        {settings && panel === 'settings' && <SettingsPanel settings={settings} busy={anyLive} onSave={saveSettings} onBack={() => setPanel('agent')} notify={notify} />}
-        {settings && panel === 'history' && <HistoryPanel onBack={() => setPanel('agent')} notify={notify} />}
+        {settings && panel === 'settings' && <SettingsPanel settings={settings} busy={anyLive} onSave={setSettings} onBack={() => setPanel('agent')} notify={notify} />}
+        {settings && panel === 'history' && <HistoryPanel busy={anyLive} days={settings.historyDays} onDelete={removeTasks} onReuse={reusePrompt} onBack={() => setPanel('agent')} notify={notify} />}
       </aside>
       <div className="splitter" onPointerDown={dragSide} onDoubleClick={() => { setSide(380); save('side', 380); }} title="拖动调整宽度" />
       <main className="stage">

@@ -1,3 +1,4 @@
+import './prepare-ocr.mjs';
 import { createServer } from 'vite';
 import { spawn } from 'node:child_process';
 import electron from 'electron';

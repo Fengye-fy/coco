@@ -25,14 +25,22 @@ async function requestResponse(settings, input, { tools = [], signal, fetchImpl 
   try {
     response = await fetchImpl(`${baseUrl}/responses`, {
       method: 'POST',
+      // Redirects can forward the entire task, including file contents and screenshots.
+      // Require a direct endpoint and let the user configure the intended destination.
+      redirect: 'manual',
       headers: { Authorization: `Bearer ${settings.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: settings.model, input, ...(tools.length ? { tools, parallel_tool_calls: false, ...(toolChoice ? { tool_choice: toolChoice } : {}) } : {}), store: false }),
       signal: combinedSignal,
     });
     // A stalled or truncated response body belongs to the same timeout/retry boundary.
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new ModelRequestError('模型服务返回了重定向，请直接填写最终 API 地址。', { status: response.status });
+    }
     raw = await response.text();
   } catch (error) {
     if (signal?.aborted) throw new ModelRequestError('任务已停止。');
+    if (error instanceof ModelRequestError) throw error;
     if (timeout.aborted) throw new ModelRequestError(`模型请求超过 ${settings.requestTimeout} 秒。`, { retryable: true });
     throw new ModelRequestError(`无法连接模型服务：${clean(error.message)}`, { retryable: true });
   }

@@ -1,19 +1,25 @@
 {
   "name": "coco-agent",
-  "version": "0.5.0",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "description": "coco: a visual agent that works inside its own workspace of web pages, desktop apps and WSA apps",
   "main": "electron/main.cjs",
   "author": "coco",
   "contributors": [
-    { "name": "GPT (OpenAI)", "role": "AI 协作作者" }
+    {
+      "name": "GPT (OpenAI)",
+      "role": "AI 协作作者"
+    }
   ],
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/build-info.mjs",
     "start": "electron .",
     "test": "node --test tests/*.test.cjs tests/*.test.mjs",
+    "test:ui": "node scripts/verify-ui.mjs",
+    "test:web": "node scripts/smoke.mjs --web-only",
+    "test:session": "node scripts/verify-session.mjs",
     "test:smoke": "node scripts/smoke.mjs",
     "test:native": "node scripts/verify-native.mjs",
     "test:native-input": "node scripts/verify-native-input.mjs",
@@ -22,16 +28,19 @@
     "test:agents": "node scripts/verify-agents.mjs",
     "test:dev": "node scripts/verify-dev.mjs",
     "icon": "electron scripts/make-icon.cjs",
-    "dist:dir": "npm run build && electron-builder --win --dir --config.electronDist=node_modules/electron/dist --config.win.signExecutable=false",
+    "dist:dir": "npm run build && electron-builder --win --dir --config.electronDist=node_modules/electron/dist --config.win.signExecutable=false && node scripts/verify-release.mjs",
     "dist": "npm run build && electron-builder --win nsis",
     "dist:portable": "npm run build && electron-builder --win portable"
   },
   "dependencies": {
     "lucide-react": "^1.66.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "tesseract.js": "6.0.1"
   },
   "devDependencies": {
+    "@tesseract.js-data/chi_sim": "1.0.0",
+    "@tesseract.js-data/eng": "1.0.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
@@ -46,16 +55,21 @@
     "appId": "com.coco.agent",
     "productName": "coco",
     "directories": {
-      "output": "release"
+      "output": "release/current"
     },
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "!node_modules/tesseract.js/dist/**/*",
+      "!node_modules/tesseract.js-core/*.wasm.js",
+      "!node_modules/tesseract.js-core/*-lstm.{js,wasm}",
       "build/icon.png",
       "package.json"
     ],
     "asarUnpack": [
-      "electron/native/**/*"
+      "electron/native/**/*",
+      "dist/ocr/**/*",
+      "node_modules/{tesseract.js,tesseract.js-core,is-url,wasm-feature-detect,bmp-js,regenerator-runtime}/**/*"
     ],
     "win": {
       "target": [
