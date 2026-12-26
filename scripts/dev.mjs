@@ -5,7 +5,7 @@ import electron from 'electron';
 
 const server = await createServer();
 await server.listen();
-const env = { ...process.env, COCO_DEV_URL: 'http://127.0.0.1:5173' };
+const env = { ...process.env, COCO_DEV_URL: 'http://127.0.0.1:' + server.httpServer.address().port };
 delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(electron, ['.'], { env, stdio: 'inherit', windowsHide: true });
 let stopping = false;

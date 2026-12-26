@@ -40,7 +40,8 @@ const EventView = memo(function EventView({ event, onCopy }: { event: TaskEvent;
     case 'user': return <div className="bubble small">{event.detail}</div>;
     case 'tool': return <Step event={event} />;
     case 'observation': return event.image ? <img className="shot" loading="lazy" decoding="async" src={event.image} alt="coco 看到的画面" />
-      : event.title === '本地 OCR' || event.title === '网页文字' ? <div className="sys">{event.title} · 仅发送文字</div> : null;
+      : ['本地 OCR', '网页文字', 'Windows 控件', '安卓控件'].includes(event.title) ? <div className="sys">{event.title} · 仅发送文字</div>
+      : event.title.startsWith('已核验') ? <div className="sys verified"><Check size={13} />{event.title}</div> : null;
     case 'error': return <div className="step error"><CircleAlert size={13} /><span>{event.title}{event.detail && event.detail !== event.title ? `：${event.detail}` : ''}</span></div>;
     case 'system': return event.title === '开始' ? null : <div className="sys">{event.title}</div>;
     case 'connection': return <div className="step"><Wifi size={13} /><span>{event.detail}</span></div>;
@@ -77,10 +78,10 @@ function Activity({ task }: { task: Task }) {
   if (!activity) return null;
   const paused = task.status === 'paused';
   const seconds = Math.max(0, Math.ceil(((activity.until || now) - now) / 1000));
-  const Icon = activity.kind === 'waiting' ? Timer : Wifi;
+  const Icon = activity.kind === 'reconnecting' ? Wifi : Timer;
   return <div className={`task-activity ${activity.kind}`} role="status">
     <Icon size={17} />
-    <div><strong>{activity.title}</strong><p>{activity.exhausted ? '进度已保留，点击“继续”重新连接。' : paused ? '已暂停，继续后恢复倒计时。' : activity.kind === 'waiting' ? '本地等待中，期间不调用模型。' : `第 ${activity.attempt} / ${activity.total} 次重试，保留当前任务。`}</p>
+    <div><strong>{activity.title}</strong><p>{activity.exhausted ? '进度已保留，点击“继续”重新连接。' : activity.kind === 'condition' ? '本地检查控件，期间不截图、不调用模型。' : paused ? '已暂停，继续后恢复倒计时。' : activity.kind === 'waiting' ? '本地等待中，期间不调用模型。' : `第 ${activity.attempt} / ${activity.total} 次重试，保留当前任务。`}</p>
       {activity.detail && <small title={activity.detail}>{activity.detail}</small>}
     </div>
     {!paused && activity.until && <time>{seconds > 0 ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : activity.kind === 'waiting' ? '观察中' : '连接中'}</time>}
@@ -93,10 +94,16 @@ function Usage({ task }: { task: Task }) {
   const count = (stats.inputTokens || 0) + (stats.outputTokens || 0);
   return <details className="task-usage">
     <summary>
-      {count ? count.toLocaleString('zh-CN') + ' Token' : '用量未返回'} · {stats.textReads || 0} 次文字提取 · {stats.screenshots || 0} 张截图 · {elapsed(stats.elapsedMs)}
+      {count ? count.toLocaleString('zh-CN') + ' Token' : '用量未返回'} · {stats.captures == null ? '' : '本地 '}{stats.captures ?? stats.screenshots ?? 0} 张截图{stats.sentImages != null && ' · 发送 ' + stats.sentImages + ' 张'} · {elapsed(stats.elapsedMs)}
       {stats.estimatedCost != null && ' · 约 $' + stats.estimatedCost.toFixed(5)}
     </summary>
     <div>{task.model} · {task.steps || 0} 轮 · {task.toolCalls || 0} 次工具调用</div>
+    {stats.requests != null && <>
+      <div>模型请求 {stats.requests} 次 · 本地核验 {stats.verifiedFields || 0} 个字段</div>
+      <div>网页读取 {stats.domReads || 0} 次 · 辅助功能补全 {stats.axNames || 0} 个名称</div>
+      <div>Windows 控件读取 {stats.uiaReads || 0} 次 · 安卓读取 {stats.androidReads || 0} 次 · OCR {stats.ocrReads || 0} 次</div>
+      <div>模型请求和发送图片数包含重试。</div>
+    </>}
     <div>输入 {stats.inputTokens || 0} Token · 输出 {stats.outputTokens || 0} Token</div>
     <div>{stats.estimatedCost == null ? '可在设置里填写单价来估算费用。' : '按已填单价和服务返回的用量估算，实际费用以账单为准。'}</div>
   </details>;

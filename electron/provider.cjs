@@ -17,6 +17,8 @@ function retryAfter(value) {
 
 async function requestResponse(settings, input, { tools = [], signal, fetchImpl = fetch, toolChoice } = {}) {
   if (!settings.apiKey) throw new ModelRequestError('请先在模型设置中保存 API Key。');
+  if (settings.observationMode === 'text' && input.some(item => item.content?.some?.(part => part.type === 'input_image')))
+    throw new ModelRequestError('纯文字模式禁止发送图片。');
   const baseUrl = normalizeBaseUrl(settings.baseUrl);
   const timeout = AbortSignal.timeout(settings.requestTimeout * 1000);
   const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -59,8 +61,10 @@ async function requestResponse(settings, input, { tools = [], signal, fetchImpl 
 }
 
 function responseText(response) {
-  return response.output.filter(x => x.type === 'message').flatMap(x => x.content || [])
-    .filter(x => x.type === 'output_text' || x.type === 'refusal').map(x => x.text || x.refusal || '').join('\n').trim();
+  const parts = response.output.filter(x => x.type === 'message').flatMap(x => x.content || []);
+  const refusal = parts.find(x => x.type === 'refusal');
+  if (refusal) throw new ModelRequestError('模型拒绝了请求。' + String(refusal.refusal || '').slice(0, 600));
+  return parts.filter(x => x.type === 'output_text').map(x => x.text || '').join('\n').trim();
 }
 
 module.exports = { requestResponse, responseText, ModelRequestError, retryAfter };

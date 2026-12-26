@@ -19,7 +19,7 @@ class NativeHost {
     if (this.ready) return this.ready;
     if (process.platform !== 'win32') return Promise.reject(new Error('窗口服务仅支持 Windows。'));
     this.ready = new Promise((resolve, reject) => {
-      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', this.name === 'uia' ? '-Mta' : '-Sta', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       this.child = child;
       let started = false, stderr = '';
       const timer = setTimeout(() => { if (!started) { child.kill(); reject(new Error('Windows 窗口服务启动超时。')); } }, 30000);
@@ -63,17 +63,29 @@ class NativeHost {
     if (this.closed || signal?.aborted || !this.child) throw new Error('任务已停止。');
     const id = ++this.seq;
     const child = this.child;
+    // A UIA provider can stall while resolving a target. Cancel that isolated
+    // process on takeover so it cannot perform a late write after resumption.
+    let abort;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         // A stalled capture must not leave subsequent input waiting in the host pipe.
         // Never kill the layout host here; it owns the original desktop window placements.
-        if (this.name === 'io' && this.child === child) { this.child = null; this.ready = null; child.kill(); }
+        if (['io', 'uia'].includes(this.name) && this.child === child) { this.child = null; this.ready = null; child.kill(); }
         reject(new Error(`Windows 窗口服务响应超时（${this.name}/${action}）。`));
       }, timeout);
       this.pending.set(id, { child, resolve, reject, timer });
+      if (this.name === 'uia' && signal) {
+        abort = () => {
+          if (!this.pending.delete(id)) return;
+          clearTimeout(timer);
+          if (this.child === child) { this.child = null; this.ready = null; child.kill(); }
+          reject(new Error('控件操作已取消，请重新读取。'));
+        };
+        signal.addEventListener('abort', abort, { once: true });
+      }
       child.stdin.write(Buffer.from(JSON.stringify({ ...args, id, action })).toString('base64') + '\n');
-    });
+    }).finally(() => { if (abort) signal.removeEventListener('abort', abort); });
   }
   close() {
     this.closed = true;

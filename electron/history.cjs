@@ -151,11 +151,15 @@ class HistoryStore {
     this.pending.set(copy.id, copy);
     this.removed.delete(copy.id);
     // Avoid evicting long-running tasks when other agents finish many short ones.
+    const evicted = [];
     while (this.items.length > LIMIT) {
       const last = this.items.findLastIndex(row => !ACTIVE.has(row.status));
       if (last < 0) break;
-      this.discard(this.items.splice(last, 1)[0].id);
+      const id = this.items.splice(last, 1)[0].id;
+      this.discard(id);
+      evicted.push(id);
     }
+    if (evicted.length) this.onEvict?.(new Set(evicted));
     if (immediate) return this.flush();
     if (this.timer === null) {
       this.timer = setTimeout(() => {

@@ -15,19 +15,45 @@ const column = (id: string): Column => ({ id: `col-${id}`, size: 1, tiles: [id],
 
 export const tilesOf = (layout: Layout) => layout.flatMap(c => c.tiles);
 
+// Repeated splits can strand one tile below the height of its own toolbar.
+// Preserve requested proportions while there is room, otherwise redistribute
+// space across the remaining neighbours without overwriting saved weights.
+function fit(weights: number[], usable: number, minimum: number) {
+  const result = Array<number>(weights.length);
+  let left = usable;
+  let free = weights.map((_, i) => i);
+  const floor = Math.min(minimum, Math.floor(usable / weights.length));
+  while (free.length) {
+    const total = sum(free.map(i => weights[i])) || 1;
+    const small = free.filter(i => left * weights[i] / total < floor);
+    if (!small.length) {
+      let used = 0;
+      for (const i of free) {
+        const start = Math.round(used / total * left);
+        used += weights[i];
+        result[i] = Math.round(used / total * left) - start;
+      }
+      break;
+    }
+    for (const i of small) { result[i] = floor; left -= floor; }
+    free = free.filter(i => result[i] == null);
+  }
+  return result;
+}
+
 export function compute(layout: Layout, width: number, height: number, gap = GAP): { boxes: Map<string, Rect>; handles: Handle[] } {
   const boxes = new Map<string, Rect>();
   const handles: Handle[] = [];
-  const total = sum(layout.map(c => c.size)) || 1;
   const usableWidth = width - gap * (layout.length - 1);
+  const widths = fit(layout.map(c => c.size), usableWidth, MIN_WIDTH);
   let x = 0;
   layout.forEach((col, ci) => {
-    const w = ci === layout.length - 1 ? width - x : Math.round(usableWidth * col.size / total);
-    const colTotal = sum(col.sizes) || 1;
+    const w = widths[ci];
     const usableHeight = height - gap * (col.tiles.length - 1);
+    const heights = fit(col.sizes, usableHeight, MIN_HEIGHT);
     let y = 0;
     col.tiles.forEach((id, ti) => {
-      const h = ti === col.tiles.length - 1 ? height - y : Math.round(usableHeight * col.sizes[ti] / colTotal);
+      const h = heights[ti];
       boxes.set(id, { x, y, width: w, height: h });
       if (ti < col.tiles.length - 1) handles.push({ kind: 'row', column: ci, index: ti, box: { x, y: y + h, width: w, height: gap } });
       y += h + gap;
@@ -45,7 +71,13 @@ export function insert(layout: Layout, id: string, near: string | null | undefin
   if (ci < 0) ci = layout.length - 1;
   const col = layout[ci];
   const ti = near != null && col.tiles.includes(near) ? col.tiles.indexOf(near) : col.tiles.length - 1;
-  const box = compute(layout, area.width, area.height).boxes.get(col.tiles[ti]);
+  const { boxes } = compute(layout, area.width, area.height);
+  const box = boxes.get(col.tiles[ti]);
+  if (dir === 'auto' && box && box.width < 2 * MIN_WIDTH + GAP && box.height < 2 * MIN_HEIGHT + GAP) {
+    const available = [...boxes.entries()].filter(([, b]) => b.width >= 2 * MIN_WIDTH + GAP || b.height >= 2 * MIN_HEIGHT + GAP);
+    const largest = available.sort(([, a], [, b]) => b.width * b.height - a.width * a.height)[0];
+    if (largest) return insert(layout, id, largest[0], 'auto', area);
+  }
   let side = dir;
   if (side === 'auto') side = box && box.width >= box.height * 1.15 ? 'right' : 'down';
   if (box && side === 'right' && box.width / 2 < MIN_WIDTH && box.height / 2 >= MIN_HEIGHT) side = 'down';

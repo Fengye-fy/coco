@@ -75,7 +75,27 @@ async function send(text) {
 try {
   await start();
   await button('设置').click();
+  assert.equal(await field('观察方式').inputValue(), 'smart');
+  assert.match(await page.locator('.mode-hint').innerText(), /优先读取/);
+  const android = page.locator('.android-settings summary');
+  await android.click();
+  assert.equal(await field('已授权的本机 ADB 地址').inputValue(), '');
+  await page.locator('.settings-section').evaluate(node => node.scrollIntoView({ block: 'start' }));
+  assert.ok(await page.locator('.form').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await page.locator('.side-page').screenshot({ path: path.join(folder, 'observation-settings.png') });
+  await android.click();
+  await field('观察方式').selectOption('vision');
+  assert.match(await page.locator('.mode-hint').innerText(), /默认发送/);
+  await field('观察方式').selectOption('text');
+  assert.match(await page.locator('.mode-hint').innerText(), /禁止截屏/);
+  assert.ok(await button('测试视觉').isDisabled());
   await saveProfile('配置一', 'mock-1', 'key-one');
+  assert.equal((await state()).settings.observationMode, 'text');
+  const blocked = await page.evaluate(async () => window.coco.testConnection({ observationMode: 'vision' }, true));
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /纯文字/);
+  assert.equal(requests.length, 0);
+  console.log('PASS: observation modes, including a pure-text transport guard before any network access');
   const first = (await state()).settings.profileId;
   await button('新增配置').click();
   await saveProfile('配置二', 'mock-2', 'key-two');
@@ -117,6 +137,11 @@ try {
   assert.equal((await agent()).queue.length, 0);
   const usage = page.locator('.task-usage summary').first();
   assert.match(await usage.innerText(), /150 Token.*0 张截图.*0\.00020/);
+  await usage.click();
+  assert.match(await page.locator('.task-usage').first().innerText(), /模型请求 1 次/);
+  assert.match(await page.locator('.task-usage').first().innerText(), /Windows 控件读取 0 次.*安卓读取 0 次.*OCR 0 次/);
+  await page.locator('.task-usage').first().screenshot({ path: path.join(folder, 'task-usage.png') });
+  await usage.click();
   console.log('PASS: templates, queue execution and cancellation, usage and price estimate');
 
   const draft = '重启后保留草稿';
@@ -128,6 +153,7 @@ try {
   await closing;
   app = null;
   await start();
+  assert.equal((await state()).settings.observationMode, 'text');
   await until(async () => (await editor().inputValue()) === draft, 'recovered draft');
   assert.equal((await agent()).id, id);
   assert.equal(await field('分配拼贴').inputValue(), 'A');

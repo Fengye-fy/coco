@@ -18,7 +18,7 @@ test('normalizes supported endpoints and rejects credential-bearing URLs', () =>
 
 test('persists encrypted keys, retains on empty edit, and explicitly clears them', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-config-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 4 }));
   const secure = { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(`encrypted:${value}`), decryptString: value => value.toString().replace(/^encrypted:/, '') };
   const store = new ConfigStore(directory, secure); await store.load();
   let result = await store.save({ ...DEFAULTS, apiKey: 'unique-api-secret' });
@@ -35,7 +35,7 @@ test('persists encrypted keys, retains on empty edit, and explicitly clears them
 
 test('restores interrupted tasks as interrupted instead of active', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-history-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 4 }));
   const store = new HistoryStore(directory);
   await store.upsert({ id: '1', status: 'running' });
   const restored = new HistoryStore(directory); await restored.load();
@@ -60,7 +60,7 @@ test('reports unsupported endpoints and redacts provider errors', async () => {
 
 test('history keeps screenshots out of the saved file', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-history-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 4 }));
   const store = new HistoryStore(directory);
   await store.upsert({ id: '1', status: 'completed', prompt: 'p', events: [{ id: 'e', kind: 'observation', image: 'data:image/jpeg;base64,AAAA' }] });
   const raw = await fs.readFile(store.file, 'utf8');
@@ -101,7 +101,7 @@ test('workspace tools only ever address their own workspace', async () => {
     input: async (id, label, args) => { calls.push(['input', id, label, args.action]); },
   };
   const tools = new WorkspaceTools(manager, 'ws-mine');
-  assert.deepEqual(tools.schemas().map(schema => schema.name), ['tiles', 'look', 'act', 'web']);
+  assert.deepEqual(tools.schemas().map(schema => schema.name), ['tiles', 'look', 'ui', 'act', 'web']);
   assert.ok(!TOOL_SCHEMAS.some(schema => /desktop|terminal|files/.test(schema.name)));
   const overview = await tools.execute('look', { mode: 'image' });
   assert.equal(overview.images.length, 1, 'empty tiles are not captured');

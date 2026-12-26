@@ -38,6 +38,9 @@ async function discardHistory(work) {
   const ids = new Set(history.summaries().map(t => t.id));
   await work();
   for (const t of history.summaries()) ids.delete(t.id);
+  forgetHistory(ids);
+}
+function forgetHistory(ids) {
   if (ids.size) {
     for (const item of engines()) item.forget(ids);
     emit({ type: 'history-removed', ids: [...ids] });
@@ -84,6 +87,7 @@ async function bootstrap() {
   const userData = app.getPath('userData');
   config = new ConfigStore(userData, safeStorage);
   history = new HistoryStore(userData);
+  history.onEvict = forgetHistory;
   const folders = new FolderStore(userData);
   await config.load();
   await history.load();
@@ -127,6 +131,8 @@ async function bootstrap() {
   handle('settings:remove', id => changeSettings(() => config.removeProfile(id)));
   handle('settings:test', async (input, vision = false) => {
     const settings = config.resolveTest(input);
+    if (vision && (settings.observationMode === 'text' || config.public().observationMode === 'text'))
+      throw new Error('纯文字模式不发送图片，请先保存其他观察方式。');
     const started = Date.now();
     const content = [{ type: 'input_text', text: vision ? 'Describe this app icon in one short Chinese sentence. This is a connection test.' : 'Reply with OK. This is an API connection test.' }];
     // The settings panel can contain a revealed key. Use bundled art for the test.
@@ -135,7 +141,9 @@ async function bootstrap() {
       content.push({ type: 'input_image', image_url: image.toDataURL(), detail: 'low' });
     }
     const result = await requestResponse(settings, [{ role: 'user', content }]);
-    return { message: responseText(result) || '模型返回成功。', latency: Date.now() - started, vision };
+    const message = responseText(result);
+    if (!message) throw new Error('模型未返回测试文本。');
+    return { message, latency: Date.now() - started, vision };
   });
   handle('history:list', () => history.summaries());
   handle('history:get', id => history.read(String(id)));

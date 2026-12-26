@@ -4,6 +4,17 @@ import { compute, insert, reconcile, remove, resize, tilesOf, GAP } from '../src
 
 const area = { width: 1200, height: 800 };
 
+test('12 automatic splits keep every tile readable instead of repeatedly halving the last one', () => {
+  const tiles = Array.from({ length: 12 }, (_, i) => ({ id: String(i) }));
+  const layout = reconcile([], tiles, area);
+  const { boxes } = compute(layout, area.width, area.height);
+  assert.equal(boxes.size, 12);
+  for (const rect of boxes.values()) {
+    assert.ok(rect.width >= 260 && rect.height >= 150, JSON.stringify(rect));
+    assert.ok(rect.x + rect.width <= area.width && rect.y + rect.height <= area.height);
+  }
+});
+
 test('the first tile fills the area; auto splits along the longer side', () => {
   let layout = insert([], 'a', null, 'auto', area);
   assert.deepEqual(compute(layout, 1200, 800).boxes.get('a'), { x: 0, y: 0, width: 1200, height: 800 });

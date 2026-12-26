@@ -31,12 +31,14 @@ export interface Settings extends Omit<Profile, 'id' | 'name'> {
   profileId: string; profileName: string; profiles: Profile[];
   maxSteps: number; requestTimeout: number; observationInterval: number; reconnectAttempts: number;
   encryptionAvailable: boolean; historyDays: number; smartWait: boolean; restoreSession: boolean;
+  observationMode: 'smart' | 'text' | 'vision';
+  androidSerial: string;
 }
 export interface SettingsInput extends Settings { apiKey?: string; clearApiKey?: boolean }
 export type TaskStatus = 'running' | 'paused' | 'waiting_input' | 'stopping' | 'completed' | 'failed' | 'stopped' | 'limited' | 'interrupted';
 export interface TaskEvent { id: string; at: string; kind: string; title: string; detail: string; image?: string }
 export interface PlanStep { title: string; status: 'pending' | 'in_progress' | 'completed' }
-export interface TaskActivity { kind: 'waiting' | 'reconnecting'; title: string; detail: string; until?: number; seconds?: number; attempt?: number; total?: number; exhausted?: boolean }
+export interface TaskActivity { kind: 'waiting' | 'condition' | 'reconnecting'; title: string; detail: string; until?: number; seconds?: number; attempt?: number; total?: number; exhausted?: boolean }
 export interface Task {
   id: string;
   workspaceId: string;
@@ -48,7 +50,11 @@ export interface Task {
   model: string;
   steps: number;
   toolCalls: number;
-  usage?: { inputTokens: number; outputTokens: number; screenshots: number; textReads?: number; elapsedMs: number; estimatedCost?: number };
+  usage?: {
+    inputTokens: number; outputTokens: number; screenshots: number; textReads?: number; elapsedMs: number; estimatedCost?: number;
+    requests?: number; sentImages?: number; captures?: number; domReads?: number; axNames?: number;
+    uiaReads?: number; androidReads?: number; ocrReads?: number; verifiedFields?: number;
+  };
   plan?: PlanStep[];
   planNote?: string;
   activity?: TaskActivity;

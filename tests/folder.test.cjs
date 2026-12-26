@@ -7,7 +7,7 @@ const { WorkspaceFolder, FolderStore } = require('../electron/folder.cjs');
 
 async function setup(t) {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-folder-'));
-  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  t.after(() => fs.rm(base, { recursive: true, force: true, maxRetries: 4 }));
   const root = path.join(base, 'work');
   const outside = path.join(base, 'outside');
   await fs.mkdir(path.join(root, 'notes'), { recursive: true });
@@ -79,7 +79,7 @@ test('only documents and media can be opened, never programs', async t => {
 
 test('remembers folders by workspace name', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-folders-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 4 }));
   const store = new FolderStore(directory);
   await store.set('coco 1', 'D:\\work');
   await store.rename('coco 1', '写周报');

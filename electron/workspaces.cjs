@@ -2,10 +2,11 @@ const { app, Menu, WebContentsView, screen, session } = require('electron');
 const { setTimeout: delay } = require('node:timers/promises');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const { NativeHost } = require('./native.cjs');
+const { webOperation, supplementNames } = require('./automation/web.cjs');
+const { readAndroid } = require('./automation/android.cjs');
 const { WorkspaceFolder, inside, canOpen } = require('./folder.cjs');
 
 const PARTITION = 'persist:coco-web';
@@ -110,34 +111,6 @@ function findApp(apps, query, android) {
   return pool.find(item => item.name.toLowerCase() === q) || pool.find(item => item.name.toLowerCase().startsWith(q)) || pool.find(item => item.name.toLowerCase().includes(q)) || null;
 }
 
-const readPage = visibleOnly => `(() => {
-  const visible = r => r.width > 0 && r.height > 0 && (!${Boolean(visibleOnly)} ||
-    (r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth));
-  document.querySelectorAll('[data-coco-id]').forEach(el => el.removeAttribute('data-coco-id'));
-  const controls = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]'))
-    .map((el, index) => ({ el, index }))
-    .filter(({ el }) => visible(el.getBoundingClientRect()) && getComputedStyle(el).visibility === 'visible')
-    .slice(0, 150).map(({ el, index }) => {
-      el.setAttribute('data-coco-id', String(index));
-      const label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title');
-      const text = label || (el.matches('input,textarea,select') || el.isContentEditable || el.querySelector('textarea,[contenteditable]') ? '' : el.innerText);
-      return { element: index, tag: el.tagName.toLowerCase(), type: el.getAttribute('type') || undefined, text: (text || '').trim().replace(/\\s+/g, ' ').slice(0, 120) };
-    });
-  // innerText also includes the contents of some editors. Omit editable text from page reads.
-  let text = '';
-  if (document.body) {
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    const range = document.createRange();
-    for (let node; text.length < 16000 && (node = walker.nextNode());) {
-      const parent = node.parentElement;
-      if (!parent || parent.isContentEditable || parent.closest('textarea,select,script,style,noscript') || !node.nodeValue.trim()) continue;
-      range.selectNodeContents(node);
-      if (visible(range.getBoundingClientRect()) && getComputedStyle(parent).visibility === 'visible') text += node.nodeValue.trim() + '\\n';
-    }
-  }
-  return { title: document.title, url: location.href, text: text.slice(0, 16000), controls };
-})()`;
-
 const KEY_NAMES = { ENTER: 'Enter', RETURN: 'Enter', ESC: 'Escape', ESCAPE: 'Escape', TAB: 'Tab', SPACE: 'Space', BACKSPACE: 'Backspace', DELETE: 'Delete', DEL: 'Delete', UP: 'Up', DOWN: 'Down', LEFT: 'Left', RIGHT: 'Right', HOME: 'Home', END: 'End', PAGEUP: 'PageUp', PAGEDOWN: 'PageDown', INSERT: 'Insert', PLUS: 'Plus', MINUS: '-' };
 const MODIFIERS = { CTRL: 'control', CONTROL: 'control', ALT: 'alt', SHIFT: 'shift', WIN: 'meta', META: 'meta', CMD: 'meta' };
 
@@ -152,6 +125,7 @@ class WorkspaceManager {
     Object.assign(this, { win, emit, createEngine, folders });
     this.layoutHost = new NativeHost('layout');
     this.io = new NativeHost('io');
+    this.uia = new NativeHost('uia');
     this.workspaces = new Map();
     this.activeId = null;
     this.catalog = null;
@@ -215,7 +189,7 @@ class WorkspaceManager {
   // Store layout identifiers, never live tasks, pending prompts, file paths or OS window handles.
   serializableState() {
     const workspaces = [...this.workspaces.values()].filter(ws => !ws.closing).map(ws => ({
-      id: ws.id, name: ws.name, focused: ws.focused,
+      id: ws.id, name: ws.name, focused: ws.focused, folderBound: Boolean(ws.folder || ws.restoreFolder),
       agents: [...ws.agents.values()].filter(agent => !agent.closing).map(({ id, name, hint, profileId, tileLabel }) =>
         ({ id, name, hint, profileId, tileLabel })),
       tiles: [...ws.tiles.values()].map(({ id, label, hint, kind, url }) =>
@@ -264,7 +238,8 @@ class WorkspaceManager {
         });
       }
       if (!ws.agents.size) this.addAgent(ws.id, {}, true);
-      const root = this.folders?.get(ws.name);
+      const root = row.folderBound !== false && this.folders?.get(ws.name);
+      ws.restoreFolder = Boolean(root);
       if (root) ws.folder = await WorkspaceFolder.open(root).catch(() => null);
     }
     if (!this.workspaces.size) return false;
@@ -346,7 +321,10 @@ class WorkspaceManager {
     this.addAgent(ws.id, {}, true);
     this.addTile(ws.id);
     if (!this.activeId) this.activeId = ws.id;
-    const saved = this.folders?.get(ws.name);
+    // Legacy installs restore the first workspace by name on startup. Reusing
+    // the name of a closed workspace must not grant a new workspace its folder.
+    const saved = this.workspaces.size === 1 && this.folders?.get(ws.name);
+    ws.restoreFolder = Boolean(saved);
     if (saved) WorkspaceFolder.open(saved).then(folder => {
       if (this.workspaces.has(ws.id) && !ws.folder && !ws.changingFolder && !ws.folderChanged && this.folders.get(ws.name) === saved && !this.busy(ws)) {
         ws.folder = folder;
@@ -395,6 +373,7 @@ class WorkspaceManager {
       await this.folders?.set(ws.name, folder?.root || null);
       ws.folder = folder;
       ws.folderChanged = true;
+      ws.restoreFolder = Boolean(folder);
     } finally { ws.changingFolder = false; }
     this.publish();
     return ws.folder?.root || null;
@@ -742,7 +721,8 @@ class WorkspaceManager {
         throw error;
       }
       if (tile.kind === 'empty') tile.kind = /^WsaClient$/i.test(found.process) ? 'android' : 'app';
-      Object.assign(tile, { hwnd: found.hwnd, pid: found.pid, process: found.process, title: found.title, status: 'ready', error: '', adoptedAt: Date.now() });
+      Object.assign(tile, { hwnd: found.hwnd, pid: found.pid, process: found.process, title: found.title, status: 'ready', error: '', adoptedAt: Date.now(),
+        androidPackage: tile.kind === 'android' ? found.className : undefined, controlIDs: new Map(), nextControl: 0 });
       tile.revision++;
     } finally { this.attaching.delete(found.hwnd); }
     this.publish();
@@ -857,6 +837,22 @@ class WorkspaceManager {
     const tile = this.tileByLabel(this.get(wsId), label);
     return `${tile.id}/${tile.revision}/${tile.hwnd || ''}`;
   }
+  tileLifetime(wsId, label) {
+    return this.tileByLabel(this.get(wsId), label).lifetime.signal;
+  }
+  async waitForMutation(wsId, label, version, ms, signal) {
+    const tile = this.tileByLabel(this.get(wsId), label);
+    check(signal, tile);
+    if (!tile.view) throw new Error('网页拼贴已变化。');
+    const timer = new AbortController();
+    try {
+      await interruptible(Promise.race([
+        webOperation(tile.view.webContents, { op: 'wait', version, ms }).catch(() => false),
+        sleep(ms, timer.signal),
+      ]), signal);
+    } finally { timer.abort(); }
+    check(signal, tile);
+  }
   // Acquired once by the tool layer, spanning action, local wait and observation.
   // Native input and capture take the global OS lock inside this lock, never in reverse.
   withTileLock(wsId, label, signal, work) {
@@ -915,7 +911,7 @@ class WorkspaceManager {
     const tile = this.tileByLabel(this.get(wsId), label);
     return this.withTileLock(wsId, label, signal, () => this.closeTile(wsId, tile.id, true, signal, callerId));
   }
-  async capture(wsId, label, max = 1400, signal, region) {
+  async capture(wsId, label, max = 1400, signal, region, lossless = false) {
     const ws = this.get(wsId);
     const tile = this.tileByLabel(ws, label);
     check(signal, tile);
@@ -945,7 +941,8 @@ class WorkspaceManager {
       const scale = Math.min(1, max / Math.max(size.width, size.height));
       const output = scale < 1 ? image.resize({ width: Math.max(1, Math.round(size.width * scale)), quality: 'good' }) : image;
       const { width, height } = output.getSize();
-      return { tile, dataUrl: `data:image/jpeg;base64,${output.toJPEG(80).toString('base64')}`, width, height };
+      const encoded = lossless ? output.toPNG() : output.toJPEG(80);
+      return { tile, dataUrl: 'data:image/' + (lossless ? 'png' : 'jpeg') + ';base64,' + encoded.toString('base64'), width, height };
     }
     if (!tile.hwnd) throw new Error(`拼贴 ${tile.label} 没有可观察的内容。`);
     const hwnd = tile.hwnd;
@@ -954,14 +951,11 @@ class WorkspaceManager {
       check(signal, tile);
       const revision = tile.revision;
       if (tile.hwnd !== hwnd) throw new Error('目标窗口已更换。');
-      const file = path.join(os.tmpdir(), `coco-shot-${randomUUID()}.jpg`);
-      try {
-        const shot = await this.io.call('capture', { hwnd, pid: tile.pid, max, path: file, region }, 20000, signal);
-        const data = await fs.promises.readFile(file);
-        check(signal, tile);
-        if (tile.hwnd !== hwnd || revision !== tile.revision) throw new Error('目标窗口已变化，请重新观察。');
-        return { tile, dataUrl: `data:image/jpeg;base64,${data.toString('base64')}`, width: shot.width, height: shot.height };
-      } finally { fs.rm(file, { force: true }, () => {}); }
+      const shot = await this.io.call('capture', { hwnd, pid: tile.pid, max, lossless, region }, 20000, signal);
+      check(signal, tile);
+      if (tile.hwnd !== hwnd || revision !== tile.revision) throw new Error('目标窗口已变化，请重新观察。');
+      if (!shot.pixels) throw new Error('窗口未返回画面。');
+      return { tile, dataUrl: 'data:image/' + (lossless ? 'png' : 'jpeg') + ';base64,' + shot.pixels, width: shot.width, height: shot.height };
     }, signal);
   }
   async input(wsId, label, args, signal) {
@@ -982,12 +976,73 @@ class WorkspaceManager {
     return this.lock(async () => {
       check(signal, tile);
       if (tile.revision !== revision || tile.hwnd !== hwnd) throw new Error('窗口已变化，请重新观察。');
-      await this.reveal(ws, tile, signal);
+      if (args.requireCurrentFocus) {
+        if (this.activeId !== ws.id || !ws.rects.get(tile.id)) throw new Error('窗口已不可见，请重新观察。');
+      } else await this.reveal(ws, tile, signal);
       check(signal, tile);
       if (tile.revision !== revision || tile.hwnd !== hwnd) throw new Error('窗口已变化，请重新观察。');
       tile.revision++;
       await this.nativeInput(tile, args, signal);
     }, signal);
+  }
+  // No global keyboard or desktop coordinates are involved in UIA reads/writes.
+  // Resolve the HWND again in the helper, including when a request was queued.
+  async nativeRequest(wsId, label, command, signal) {
+    const ws = this.get(wsId), tile = this.tileByLabel(ws, label);
+    if (!tile.hwnd || !tile.pid || !['app', 'android'].includes(tile.kind)) throw new Error('请等待窗口就绪。');
+    const { hwnd, pid } = tile;
+    const revision = tile.revision;
+    const write = ['set', 'perform'].includes(command.op);
+    signal = tileSignal(tile, signal);
+    const request = async () => {
+      check(signal, tile);
+      if (tile.revision !== revision || tile.hwnd !== hwnd || tile.pid !== pid || disconnected(ws, tile))
+        throw new Error('窗口已变化，请重新读取。');
+      if (write) tile.revision++;
+      const data = await this.uia.call('ui', { ...command, hwnd, pid }, 4500, signal);
+      check(signal, tile);
+      if (tile.revision !== revision + Number(write) || tile.hwnd !== hwnd || tile.pid !== pid || disconnected(ws, tile))
+        throw new Error('窗口已变化，请重新读取。');
+      return data;
+    };
+    return write ? this.lock(request, signal) : request();
+  }
+  async nativeControls(wsId, label, options, signal, androidSerial) {
+    const tile = this.tileByLabel(this.get(wsId), label);
+    const revision = tile.revision;
+    let data;
+    try {
+      data = await this.nativeRequest(wsId, label, { op: 'read', ...options }, signal);
+    } catch (error) {
+      check(signal, tile);
+      if (revision !== tile.revision || !tile.hwnd || !tile.pid || /changed|变化|更换/.test(error.message)) throw error;
+      // A custom-drawn surface or stalled provider may not expose controls.
+      // Only look may choose a fallback. Never retry an input this way.
+      data = { controls: [], lines: [], rows: [] };
+    }
+    const page = { source: 'uia', title: tile.title, truncated: data.truncated };
+    if (tile.kind === 'android' && androidSerial && !data.controls.length && !data.lines.length && !data.rows.length) {
+      const android = await readAndroid({ serial: androidSerial, pkg: tile.androidPackage, signal: tileSignal(tile, signal), options });
+      check(signal, tile);
+      if (revision !== tile.revision) throw new Error('安卓窗口已变化，请重新读取。');
+      if (android) return { ...android, title: tile.title };
+    }
+    if (['read_list', 'read_table'].includes(options.kind)) return { ...page, rows: data.rows || [] };
+    const ids = tile.controlIDs ??= new Map();
+    tile.nextControl ??= 0;
+    const controls = data.controls.map(({ token, ...item }) => {
+      if (!ids.has(token)) ids.set(token, tile.nextControl++);
+      return { ...item, element: ids.get(token), ref: token };
+    });
+    if (ids.size > 2000) {
+      const live = new Set(controls.map(item => item.ref));
+      for (const token of ids.keys()) if (!live.has(token)) ids.delete(token);
+    }
+    return { ...page, controls, text: data.lines.join('\n') };
+  }
+  async nativeControl(wsId, label, { op, method, text, amount, ref }, signal) {
+    if (!['validate', 'set', 'verify', 'perform'].includes(op) || !ref) throw new Error('请重新读取窗口控件。');
+    return this.nativeRequest(wsId, label, { op, method, text, amount, ref }, signal);
   }
   async nativeInput(tile, args, signal) {
     const hwnd = tile.hwnd;
@@ -1011,12 +1066,12 @@ class WorkspaceManager {
         if (typeof args.text !== 'string' || !args.text || args.text.length > 5000) throw new Error('输入内容需为 1–5000 字。');
         // Split by code point so stopping a long input never leaves half a surrogate pair.
         for (const [index, text] of args.text.match(/[\s\S]{1,16}/gu).entries()) {
-          await dispatch('type', { text, continuation: index > 0 });
+          await dispatch('type', { text, continuation: index > 0 || !!args.requireCurrentFocus });
         }
         return;
       case 'key':
         if (!args.key) throw new Error('请指定按键。');
-        return dispatch('key', { key: String(args.key) });
+        return dispatch('key', { key: String(args.key), requireCurrentFocus: !!args.requireCurrentFocus });
       default: throw new Error('未知的操作。');
     }
   }
@@ -1072,22 +1127,31 @@ class WorkspaceManager {
   }
   async requireTextTarget(tile, signal, elementId = null) {
     const revision = tile.revision;
-    const editable = await interruptible(tile.view.webContents.executeJavaScript(`(() => {
-      let el = document.activeElement;
-      while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
-      if (!el || el.disabled || el.readOnly) return false;
-      if (${elementId} !== null && el.getAttribute('data-coco-id') !== '${elementId}') return false;
-      return el.isContentEditable || el.matches('textarea,iframe') ||
-        (el.matches('input') && /^(text|search|url|email|tel|password|number)$/.test(el.type));
-    })()`), signal);
+    const editable = await interruptible(webOperation(tile.view.webContents, { op: 'focused', element: elementId }), signal);
     check(signal, tile);
     if (!editable || tile.revision !== revision) throw new Error('网页输入框未获得焦点，请重新观察并点击输入框。');
+  }
+  // Private adapter used by the local executor. No operation names or scripts from
+  // the model are passed through to the renderer.
+  async webControl(wsId, label, command, signal) {
+    const tile = this.tileByLabel(this.get(wsId), label);
+    const revision = tile.revision;
+    signal = tileSignal(tile, signal);
+    const wc = await this.ready(tile, signal);
+    check(signal, tile);
+    if (revision !== tile.revision) throw new Error('网页已变化，请重新读取。');
+    if (command.op === 'set') tile.revision++;
+    const result = await interruptible(webOperation(wc, command), signal);
+    check(signal, tile);
+    if (tile.revision !== revision + (command.op === 'set' ? 1 : 0)) throw new Error('网页已变化，请重新读取。');
+    return result;
   }
   async web(wsId, label, args, signal) {
     const ws = this.get(wsId);
     const tile = this.tileByLabel(ws, label);
     check(signal, tile);
     if (!tile.view) throw new Error(`拼贴 ${tile.label} 不是网页。`);
+    signal = tileSignal(tile, signal);
     const wc = tile.view.webContents;
     const initial = tile.revision;
     if (['read', 'click_element', 'fill'].includes(args.action)) {
@@ -1113,16 +1177,19 @@ class WorkspaceManager {
         await this.ready(tile, signal);
         return { url: wc.getURL(), title: wc.getTitle() };
       }
-      case 'read': return interruptible(wc.executeJavaScript(readPage(args.visibleOnly), true), signal);
+      case 'read': {
+        const page = await interruptible(webOperation(wc, { op: 'read', visibleOnly: !!args.visibleOnly,
+          kind: args.kind, query: args.query, limit: args.limit, offset: args.offset }), signal);
+        const named = await interruptible(supplementNames(wc, page, signal), signal);
+        delete page.missing;
+        if (named) page.ax = named;
+        check(signal, tile);
+        if (tile.revision !== initial) throw new Error('网页已变化，请重新读取。');
+        return page;
+      }
       case 'click_element': {
         const id = element();
-        const center = await interruptible(wc.executeJavaScript(`(() => {
-          const el = document.querySelector('[data-coco-id="${id}"]');
-          if (!el || el.disabled) return null;
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
-          return el.contains(document.elementFromPoint(x, y)) ? {x, y} : null;
-        })()`, true), signal);
+        const center = await interruptible(webOperation(wc, { op: 'center', element: id }), signal);
         check(signal, tile);
         if (!center || tile.revision !== initial) throw new Error('元素不存在、已变化或被遮挡，请重新 read。');
         const zoom = wc.getZoomFactor();
@@ -1136,16 +1203,7 @@ class WorkspaceManager {
       case 'fill': {
         const id = element();
         if (typeof args.text !== 'string' || args.text.length > 5000) throw new Error('请提供最多 5000 字的内容。');
-        const ok = await interruptible(wc.executeJavaScript(`(() => {
-          const el = document.querySelector('[data-coco-id="${id}"]');
-          if (!el || el.disabled || el.readOnly || (!el.matches('input,textarea') && !el.isContentEditable)) return false;
-          el.scrollIntoView({ block: 'center', behavior: 'instant' });
-          el.focus();
-          if (el !== document.activeElement) return false;
-          if (typeof el.select === 'function') el.select();
-          else document.execCommand('selectAll');
-          return true;
-        })()`, true), signal);
+        const ok = await interruptible(webOperation(wc, { op: 'focus', element: id }), signal);
         check(signal, tile);
         if (!ok || tile.revision !== initial) throw new Error('元素不可编辑或已变化，请重新 read。');
         await this.requireTextTarget(tile, signal, id);
@@ -1172,6 +1230,7 @@ class WorkspaceManager {
     await Promise.race([Promise.allSettled(releases), sleep(5000)]);
     this.layoutHost.close();
     this.io.close();
+    this.uia?.close();
   }
 }
 

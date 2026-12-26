@@ -219,3 +219,19 @@ test('session round trip keeps stable ids and assignments, never credentials, qu
   assert.deepEqual([...restored.get(ws.id).tiles.keys()], [...ws.tiles.keys()]);
   assert.equal(restored.tileByLabel(restored.get(ws.id), 'D').kind, 'empty');
 });
+
+test('recycling a workspace name does not regrant the old folder, including on restart', async () => {
+  const { m, ws } = setup();
+  const survivor = m.createWorkspace();
+  const folders = { get: name => name === ws.name ? process.cwd() : null };
+  m.folders = folders;
+  await m.closeWorkspace(ws.id);
+  const fresh = m.createWorkspace();
+  assert.equal(fresh.name, ws.name);
+  assert.equal(fresh.folder, null);
+  const restored = manager();
+  restored.folders = folders;
+  assert.ok(await restored.restoreState(m.serializableState()));
+  assert.equal(restored.get(fresh.id).folder, null);
+  assert.equal(restored.get(survivor.id).folder, null);
+});

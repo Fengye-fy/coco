@@ -31,6 +31,10 @@ try {
   await place(900, 700);
   // Same process, different window: focus must be checked by HWND, not process ID.
   assert.equal(await io.call('focus', { hwnd: fixture.other }), true);
+  await assert.rejects(io.call('type', { hwnd: fixture.target, text: 'never', continuation: true }), /焦点已改变/);
+  await assert.rejects(io.call('key', { hwnd: fixture.target, key: 'ENTER', requireCurrentFocus: true }), /焦点已改变/);
+  assert.doesNotMatch(await fs.readFile(log, 'utf8'), /key\|/);
+  console.log('PASS: a focus change blocks continuation text and shortcuts without retargeting');
   await io.call('type', { hwnd: fixture.target, text: 'Q' });
   await sleep(150);
   assert.match(await fs.readFile(log, 'utf8'), /key\|input-target\|Q/, 'typing focuses the exact target even when another same-process window is foreground');

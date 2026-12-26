@@ -12,7 +12,8 @@ export default defineConfig(({ command }) => {
       apply: 'serve',
       transformIndexHtml(html) { return html.replace("script-src 'self';", `script-src 'self' 'nonce-${nonce}';`); },
     }],
-    server: { host: '127.0.0.1', port: 5173, strictPort: true, watch: { ignored: ['**/artifacts/**', '**/release/**', '**/.dev-data/**'] } },
+    // Windows can reserve 5173 for virtual networking. Bind an available loopback port.
+    server: { host: '127.0.0.1', port: 0, strictPort: true, watch: { ignored: ['**/artifacts/**', '**/release/**', '**/.dev-data/**'] } },
     build: { outDir: 'dist', sourcemap: false },
   };
 });

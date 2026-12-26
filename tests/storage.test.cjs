@@ -8,7 +8,7 @@ const { HistoryStore } = require('../electron/history.cjs');
 
 async function temporary(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'coco-storage-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 4 }));
   return directory;
 }
 const secure = {
@@ -178,4 +178,21 @@ test('a damaged index is backed up, then recovered from individual task files', 
   await restored.load();
   assert.equal((await restored.read('one')).result, 'finished');
   assert.equal((await fs.readdir(directory)).filter(name => name.startsWith('history.json.invalid-')).length, 1);
+});
+
+test('automatic history eviction removes an inactive task from live conversation state', async t => {
+  const { AgentEngine } = require('../electron/agent.cjs');
+  const history = new HistoryStore(await temporary(t));
+  const engine = new AgentEngine({ config: {}, history, emit() {}, tools: {} });
+  const expired = { id: 'expired', status: 'completed', prompt: 'old', result: 'old answer' };
+  engine.tasks = [expired];
+  engine.task = expired;
+  engine.turns = [Object.assign([{ role: 'user', content: 'old' }], { taskId: expired.id })];
+  history.onEvict = ids => engine.forget(ids);
+  history.items = [...Array.from({ length: 99 }, (_, i) => ({ id: 'new' + i, status: 'completed' })), expired];
+  await history.upsert({ id: 'newest', status: 'completed' });
+  assert.equal(history.summaries().length, 100);
+  assert.equal(engine.turns.length, 0);
+  assert.equal(engine.task, null);
+  assert.deepEqual(engine.tasks, []);
 });

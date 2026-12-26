@@ -1,5 +1,5 @@
 import { waitForTile } from './tile-ready.mjs';
-// End-to-end check with a local mock model: a web tile and an embedded Notepad tile, driven only through coco's tools.
+// End-to-end check using only a local mock model, a web tile and disposable WinForms windows.
 import { _electron as electron } from 'playwright-core';
 import electronPath from 'electron';
 import fs from 'node:fs/promises';
@@ -31,7 +31,8 @@ const server = http.createServer(async (req, res) => {
   requests.push(data);
   res.writeHead(200, { 'Content-Type': 'application/json' });
   if (!data.tools) { res.end(JSON.stringify(message('OK · 测试成功'))); return; }
-  const next = script.shift();
+  const step = script.shift();
+  const next = typeof step === 'function' ? step(data.input.at(-1)?.output || '') : step;
   if (typeof next === 'string') res.end(JSON.stringify(message(next)));
   else res.end(JSON.stringify({ id: `mock-${++turn}`, status: 'completed', output: [{ type: 'function_call', call_id: `call-${turn}`, name: next[0], arguments: JSON.stringify(next[1]) }] }));
 });
@@ -44,9 +45,9 @@ const images = request => request.input.filter(item => Array.isArray(item.conten
 // window can restore personal tabs, so it is unsuitable for destructive key tests.
 let app, page, fixtureProcess;
 const inputLog = path.join(directory, 'input.log');
-async function openFixture() {
-  await fs.writeFile(inputLog, '');
-  fixtureProcess = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'scripts/fixtures/native-input.ps1')], {
+async function openFixture(controls = false) {
+  if (!controls) await fs.writeFile(inputLog, '');
+  fixtureProcess = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, controls ? 'scripts/fixtures/controls.ps1' : 'scripts/fixtures/native-input.ps1')], {
     windowsHide: true, env: { ...process.env, COCO_SMOKE_TARGET_ONLY: '1', COCO_INPUT_FIXTURE_LOG: inputLog }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -58,6 +59,7 @@ async function openFixture() {
     createInterface({ input: fixtureProcess.stdout }).on('line', line => {
       try {
         const result = JSON.parse(line);
+        if (controls && Number.isSafeInteger(result)) { clearTimeout(timer); resolve(String(result)); }
         if (result.target) { clearTimeout(timer); resolve(result.target); }
       } catch { /* Wait for the fixture JSON. */ }
     });
@@ -131,6 +133,24 @@ try {
   assert.ok(await page.locator('.shot').count() >= 3, 'thumbnails show in the agent panel');
   console.log('PASS: agent sees the web tile, clicks, types Chinese, reads, clicks an element, scrolls, asks the user');
 
+  const startStructured = requests.length;
+  script = [
+    ['ui', { tile: 'A', action: 'read' }],
+    ['ui', { tile: 'A', action: 'fill_form', fields: [{ element: 0, text: '结构化验证' }] }],
+    ['ui', { tile: 'A', action: 'click', element: 1 }],
+    ['ui', { tile: 'A', action: 'wait_until', query: '结构化验证', seconds: 3 }],
+    '控件操作验证完成。',
+  ];
+  await page.getByLabel('给 coco 的消息').fill('SMOKE：通过控件核验网页');
+  await page.getByLabel('给 coco 的消息').press('Enter');
+  await page.getByText('控件操作验证完成。').waitFor({ timeout: 30000 });
+  const structured = requests.slice(startStructured);
+  assert.ok(structured.every(r => images(r) === 0 && r.tools.some(tool => tool.name === 'ui')));
+  assert.match(structured[2].input.at(-1).output, /1\/1 verified/);
+  assert.match(structured[4].input.at(-1).output, /结构化验证/);
+  assert.equal(structured.length, 5);
+  console.log('PASS: structured web operation through renderer, agent, tool, native web view and model payload');
+
   if (process.platform === 'win32' && !process.argv.includes('--web-only')) {
     const wsId = await page.evaluate(async () => (await window.coco.bootstrap()).data.activeId);
     const target = await openFixture();
@@ -154,7 +174,12 @@ try {
     assert.ok(ocr, JSON.stringify(outputs().slice(-6)));
     assert.match(ocr.input.at(-1).output, /\d+,\d+ .*保存文件.*823/);
     assert.equal(images(ocr), 0);
-    console.log('PASS: desktop OCR returned Chinese, digits and full-tile coordinates with no image payload');
+    const nativeTask = await page.evaluate(async () => Object.values((await window.coco.bootstrap()).data.sessions).flat().at(-1));
+    assert.equal(nativeTask.usage.captures, 2, 'one explicit image and one local OCR. No per-key captures');
+    assert.equal(nativeTask.usage.ocrReads, 1);
+    assert.equal(nativeTask.usage.sentImages, 1);
+    assert.ok(nativeTask.usage.uiaReads >= 1, 'try Windows controls before falling back on painted text');
+    console.log('PASS: desktop OCR returned Chinese and digits once, with no per-action capture or image payload');
     const look = outputs().find(text => text.startsWith('Screenshot of B'));
     const [w, h] = look.match(/(\d+)×(\d+)/).slice(1).map(Number);
     assert.ok(Math.abs(w - body.width) <= 3 && Math.abs(h - body.height) <= 3, `window ${w}×${h} fills the tile body ${body.width}×${body.height}`);
@@ -165,6 +190,41 @@ try {
     assert.ok(!outputs().some(text => text.includes('"error"')), 'no tool errors');
     await page.evaluate(async ([id, tile]) => window.coco.closeTile(id, tile), [wsId, tileId]);
     console.log('PASS: Dedicated Windows fixture embedded in tile B, placed to the pixel, captured, clicked, typed Chinese, closed');
+    fixtureProcess?.kill();
+    const targetControls = await openFixture(true);
+    const controlsId = await page.evaluate(async id => (await window.coco.addTile(id, { dir: 'right' })).data, wsId);
+    const attached = await page.evaluate(async ([id, tile, hwnd]) => window.coco.openTile(id, tile, { kind: 'window', hwnd }),
+      [wsId, controlsId, targetControls]);
+    assert.ok(attached.ok, attached.error);
+    await waitForTile(page, wsId, t => t.id === controlsId, 30000);
+    let preview, check;
+    const startControls = requests.length;
+    script = [
+      ['look', { tile: 'B' }],
+      text => {
+        const find = name => Number(text.split('\n').find(row => row.startsWith('#') && row.includes(name))?.match(/^#(\d+)/)?.[1]);
+        preview = find('preview'); check = find('Check');
+        return ['ui', { tile: 'B', action: 'fill_form', fields: [{ element: find('项目'), text: '项目818' }, { element: find('Team'), text: 'QA' }] }];
+      },
+      () => ['ui', { tile: 'B', action: 'toggle', element: preview }],
+      () => ['ui', { tile: 'B', action: 'click', element: check }],
+      ['ui', { tile: 'B', action: 'wait_until', query: 'Verified 818', seconds: 2 }],
+      'Windows 控件验证完成。',
+    ];
+    await page.getByLabel('给 coco 的消息').fill('SMOKE：使用 Windows 控件');
+    await page.getByLabel('给 coco 的消息').press('Enter');
+    await page.getByText('Windows 控件验证完成。').waitFor({ timeout: 30000 });
+    const windows = requests.slice(startControls);
+    const usage = await page.evaluate(async () => Object.values((await window.coco.bootstrap()).data.sessions).flat().at(-1).usage);
+    assert.match(windows[1].input.at(-1).output, /UIA ready/);
+    assert.match(windows.at(-1).input.at(-1).output, /Verified 818/);
+    assert.doesNotMatch(JSON.stringify(windows), /private-edit|secret-password/);
+    assert.equal(usage.captures, 0);
+    assert.equal(usage.sentImages, 0);
+    assert.equal(usage.verifiedFields, 2);
+    assert.ok(usage.uiaReads >= 1);
+    await page.evaluate(async ([id, tile]) => window.coco.closeTile(id, tile), [wsId, controlsId]);
+    console.log('PASS: embedded Windows control tree, form, toggle and button with zero captures');
   }
 
   await page.screenshot({ path: path.join(directory, 'coco-renderer.png') });

@@ -34,6 +34,7 @@ public class CocoPlaced {
 
 public class CocoShot {
     public string path { get; set; }
+    public string pixels { get; set; }
     public int width { get; set; }
     public int height { get; set; }
 }
@@ -273,6 +274,35 @@ public static class CocoNative {
         if (!IsWindowVisible(handle) || IsIconic(handle)) throw new Exception("窗口当前不可见。");
     }
 
+    // A small overlay can fall between sample points. Inspect the z-order and
+    // rectangle of every window above the target before AND after screen copy.
+    // Do not inspect their content. Reject uncertain shapes and translucent targets.
+    static void RequireUncovered(IntPtr handle, RECT area) {
+        RequireVisible(handle);
+        const string blocked = "窗口被遮挡或无法确认截图区域，请将拼贴完整显示在前台。";
+        RECT now = Area(handle);
+        if (area.Left < now.Left || area.Top < now.Top || area.Right > now.Right || area.Bottom > now.Bottom ||
+            (GetWindowLongPtr(handle, GWL_EXSTYLE).ToInt64() & (0x80000L | 0x20L)) != 0)
+            throw new Exception(blocked);
+        IntPtr region = CreateRectRgn(0, 0, 0, 0);
+        if (region == IntPtr.Zero) throw new Exception(blocked);
+        try { if (GetWindowRgn(handle, region) == 3) throw new Exception(blocked); }
+        finally { DeleteObject(region); }
+        int count = 0;
+        for (IntPtr other = GetWindow(handle, 3); other != IntPtr.Zero; other = GetWindow(other, 3)) {
+            if (++count > 1024) throw new Exception(blocked);
+            if (!IsWindowVisible(other) || IsIconic(other)) continue;
+            int cloaked;
+            if (DwmGetWindowAttribute(other, 14, out cloaked, 4) == 0 && cloaked != 0) continue;
+            RECT r;
+            if (!GetWindowRect(other, out r)) throw new Exception(blocked);
+            if (r.Right > r.Left && r.Bottom > r.Top && r.Left < area.Right && r.Right > area.Left &&
+                r.Top < area.Bottom && r.Bottom > area.Top) throw new Exception(blocked);
+        }
+        if (!Owns(handle, area.Left, area.Top) || !Owns(handle, area.Right - 1, area.Bottom - 1) ||
+            !Owns(handle, area.Right - 1, area.Top) || !Owns(handle, area.Left, area.Bottom - 1)) throw new Exception(blocked);
+    }
+
     static POINT Point(IntPtr handle, double nx, double ny) {
         RequireVisible(handle);
         if (double.IsNaN(nx) || double.IsNaN(ny) || nx < 0 || nx > 1000 || ny < 0 || ny > 1000) throw new Exception("坐标必须在 0–1000 之间。");
@@ -282,7 +312,7 @@ public static class CocoNative {
         return p;
     }
 
-    public static CocoShot Capture(long id, int max, string path, double x, double y, double width, double height) {
+    public static CocoShot Capture(long id, int max, string path, double x, double y, double width, double height, bool lossless) {
         IntPtr handle = Handle(id);
         RequireVisible(handle);
         RECT r; GetWindowRect(handle, out r);
@@ -310,21 +340,29 @@ public static class CocoNative {
             if (printed && !Blank(full)) {
                 g.DrawImage(full, new Rectangle(0, 0, ow, oh), new Rectangle(a.Left - r.Left, a.Top - r.Top, aw, ah), GraphicsUnit.Pixel);
             } else {
-                // Screen pixels are only used when every sample point really shows this window, never what covers it.
-                for (int i = 1; i < 4; i++) for (int j = 1; j < 4; j++)
-                    if (!Owns(handle, a.Left + aw * i / 4, a.Top + ah * j / 4)) throw new Exception("窗口被遮挡，无法截图。请把 coco 放到前台。");
+                RequireUncovered(handle, a);
                 using (var screen = new Bitmap(aw, ah, PixelFormat.Format24bppRgb)) {
                     using (var sg = Graphics.FromImage(screen)) sg.CopyFromScreen(a.Left, a.Top, 0, 0, new Size(aw, ah));
+                    RequireUncovered(handle, a);
                     g.DrawImage(screen, new Rectangle(0, 0, ow, oh));
                 }
             }
-            var codec = Array.Find(ImageCodecInfo.GetImageEncoders(), c => c.MimeType == "image/jpeg");
-            using (var parameters = new EncoderParameters(1)) {
-                parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
-                output.Save(path, codec, parameters);
+            // The application requests in-memory pixels. A file path is supported
+            // only for the native regression fixture. OCR receives lossless input.
+            using (var bytes = new System.IO.MemoryStream()) {
+                if (lossless) output.Save(bytes, ImageFormat.Png);
+                else {
+                    var codec = Array.Find(ImageCodecInfo.GetImageEncoders(), c => c.MimeType == "image/jpeg");
+                    using (var parameters = new EncoderParameters(1)) {
+                        parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
+                        output.Save(bytes, codec, parameters);
+                    }
+                }
+                if (!String.IsNullOrEmpty(path)) System.IO.File.WriteAllBytes(path, bytes.ToArray());
+                return new CocoShot { path = path, width = ow, height = oh,
+                    pixels = String.IsNullOrEmpty(path) ? Convert.ToBase64String(bytes.ToArray()) : null };
             }
         }
-        return new CocoShot { path = path, width = ow, height = oh };
     }
 
     static bool Blank(Bitmap image) {
@@ -418,7 +456,14 @@ public static class CocoNative {
         }
     }
 
-    public static void Key(long id, string chord) { RequireFocus(id); Press(chord); }
+    public static void Key(long id, string chord, bool currentOnly) {
+        if (currentOnly) {
+            IntPtr handle = Handle(id);
+            RequireVisible(handle);
+            if (!Foreground(handle)) throw new Exception("输入焦点已改变，请重新观察。");
+        } else RequireFocus(id);
+        Press(chord);
+    }
 
     static ushort Vk(string name, out bool extended) {
         extended = false;
@@ -479,6 +524,16 @@ public static class CocoNative {
 function Invoke-Request($request) {
     if ($request.pid) { [CocoNative]::CheckProcess([long]$request.hwnd, [int]$request.pid) }
     switch ([string]$request.action) {
+        'ui' {
+            if (-not ('CocoUI' -as [type])) {
+                Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+                $refs = [Windows.Automation.AutomationElement].Assembly.Location, [Windows.Automation.ControlType].Assembly.Location, [System.Windows.Rect].Assembly.Location
+                Add-Type -ReferencedAssemblies $refs -Path (Join-Path $PSScriptRoot 'uia.cs')
+            }
+            $ui = [CocoUI]::new([long]$request.hwnd, [int]$request.pid, [string]$request.kind, [string]$request.query, [int]$request.offset, [int]$request.limit)
+            if ($request.op -eq 'read') { return $ui.Read() }
+            return $ui.Control([string]$request.ref, [string]$request.op, [string]$request.method, [string]$request.text, [int]$request.amount)
+        }
         # The leading comma keeps one-item and empty arrays from being unrolled by the pipeline.
         'windows' { return ,@([CocoNative]::Windows([int]$request.exclude)) }
         'attach' { [CocoNative]::Attach([long]$request.hwnd, [long]$request.owner); return $true }
@@ -488,14 +543,14 @@ function Invoke-Request($request) {
         'focus' { return [CocoNative]::Focus([long]$request.hwnd) }
         'capture' {
             $r = $request.region
-            return [CocoNative]::Capture([long]$request.hwnd, [int]$request.max, [string]$request.path, [double]$r.x, [double]$r.y, [double]$r.width, [double]$r.height)
+            return [CocoNative]::Capture([long]$request.hwnd, [int]$request.max, [string]$request.path, [double]$r.x, [double]$r.y, [double]$r.width, [double]$r.height, [bool]$request.lossless)
         }
         'click' { [CocoNative]::Click([long]$request.hwnd, [double]$request.x, [double]$request.y, [string]$request.button, [int]$request.count); return $true }
         'move' { [CocoNative]::Move([long]$request.hwnd, [double]$request.x, [double]$request.y); return $true }
         'drag' { [CocoNative]::Drag([long]$request.hwnd, [double]$request.x, [double]$request.y, [double]$request.toX, [double]$request.toY); return $true }
         'scroll' { [CocoNative]::Scroll([long]$request.hwnd, [double]$request.x, [double]$request.y, [int]$request.amount); return $true }
         'type' { [CocoNative]::Type([long]$request.hwnd, [string]$request.text, [bool]$request.continuation); return $true }
-        'key' { [CocoNative]::Key([long]$request.hwnd, [string]$request.key); return $true }
+        'key' { [CocoNative]::Key([long]$request.hwnd, [string]$request.key, [bool]$request.requireCurrentFocus); return $true }
         'launch' {
             if ($request.android) { [CocoNative]::Launch([string]$request.client, '/launch wsa://' + [string]$request.app) }
             else { [CocoNative]::Launch((Join-Path $env:WINDIR 'explorer.exe'), 'shell:AppsFolder\' + [string]$request.app) }

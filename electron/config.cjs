@@ -1,6 +1,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { validSerial } = require('./automation/android.cjs');
 
 const DEFAULTS = {
   baseUrl: 'https://api.openai.com/v1',
@@ -10,6 +11,8 @@ const DEFAULTS = {
   observationInterval: 60,
   reconnectAttempts: 6,
   smartWait: true,
+  observationMode: 'smart',
+  androidSerial: '',
   restoreSession: true,
   historyDays: 30,
   inputPrice: 0,
@@ -40,11 +43,15 @@ function validateSettings(input) {
   const historyDays = Number(input.historyDays ?? DEFAULTS.historyDays);
   const inputPrice = Number(input.inputPrice ?? 0), outputPrice = Number(input.outputPrice ?? 0);
   const smartWait = input.smartWait ?? DEFAULTS.smartWait, restoreSession = input.restoreSession ?? DEFAULTS.restoreSession;
+  const observationMode = input.observationMode ?? DEFAULTS.observationMode;
+  const androidSerial = input.androidSerial ?? DEFAULTS.androidSerial;
+  if (!['smart', 'text', 'vision'].includes(observationMode)) throw new Error('无效的观察方式。');
+  if (androidSerial !== '' && !validSerial(androidSerial)) throw new Error('安卓设备仅支持 127.0.0.1 加端口，留空可关闭。');
   if (typeof smartWait !== 'boolean' || typeof restoreSession !== 'boolean') throw new Error('智能等待与会话恢复必须是开关。');
   if (!Number.isInteger(historyDays) || historyDays < 0 || historyDays > 3650) throw new Error('历史保留天数应为 0–3650 的整数。');
   if (![inputPrice, outputPrice].every(n => Number.isFinite(n) && n >= 0 && n <= 1000000)) throw new Error('模型单价应为每百万 Token 0–1000000 美元。');
   return { baseUrl: normalizeBaseUrl(input.baseUrl), model: input.model.trim(), inputPrice, outputPrice,
-    maxSteps, requestTimeout, observationInterval, reconnectAttempts, smartWait, restoreSession, historyDays };
+    maxSteps, requestTimeout, observationInterval, reconnectAttempts, observationMode, androidSerial, smartWait, restoreSession, historyDays };
 }
 
 // Endpoint, model, credentials and prices are per profile. Operational settings are shared.

@@ -69,7 +69,7 @@ export function SettingsPanel({ settings, busy, onSave, onBack, notify }: { sett
         <button className="ghost" disabled={locked || !selected} onClick={() => select('new')}><Plus size={14} />新增配置</button>
         <button className="icon-btn" disabled={locked || !selected || settings.profiles.length < 2} title="删除配置" aria-label="删除配置" onClick={remove}><Trash2 size={14} /></button>
       </div>
-      <p className="hint">保存后设为默认。切换服务会重置相关分身对话。请选择支持 Responses API、图片和工具调用的模型。</p>
+      <p className="hint">保存后设为默认。切换服务会重置相关分身对话。模型需支持 Responses API 和工具调用。发送图片还需要视觉能力。</p>
       <label className="field"><span>配置名称</span><input value={form.profileName} maxLength={48} disabled={locked} onChange={e => update('profileName', e.target.value)} placeholder="例如：日常任务" /></label>
       <label className="field"><span>API 地址</span><input value={form.baseUrl} disabled={locked} onChange={e => {
         if (!sameOrigin(form.baseUrl, e.target.value)) { update('apiKey', ''); setShowKey(false); }
@@ -86,17 +86,36 @@ export function SettingsPanel({ settings, busy, onSave, onBack, notify }: { sett
       <label className="field"><span>模型</span><input value={form.model} disabled={locked} onChange={e => update('model', e.target.value)} spellCheck={false} /></label>
       <div className="actions">
         <button className="ghost" disabled={locked} onClick={() => test(false)}>{testing === 'text' ? <LoaderCircle size={13} className="spin" /> : <Zap size={13} />}测试连接</button>
-        <button className="ghost" disabled={locked} onClick={() => test(true)}>{testing === 'vision' ? <LoaderCircle size={13} className="spin" /> : <Eye size={13} />}测试视觉</button>
+        <button className="ghost" disabled={locked || form.observationMode === 'text' || settings.observationMode === 'text'} onClick={() => test(true)}>{testing === 'vision' ? <LoaderCircle size={13} className="spin" /> : <Eye size={13} />}测试视觉</button>
       </div>
       {result && <div className="result"><Check size={14} /><div><strong>{result.vision ? '视觉可用' : '连接成功'} · {(result.latency / 1000).toFixed(1)} s</strong><p>{result.message}</p></div></div>}
       {failure && <div className="result error"><CircleAlert size={14} /><p>{failure}</p></div>}
-      <p className="hint">密钥由 Windows 加密保存。视觉测试仅发送应用图标。模型自主选择观察方式，默认读取网页文字或在本机识别应用截图。任务和工具返回的文字会发给模型，选择图片时还会发送拼贴截图。</p>
+      <p className="hint">密钥由 Windows 加密保存。视觉测试只发送应用图标。任务和工具返回的文字会发送给模型。</p>
       <div className="row2">
         <label className="field"><span>输入单价</span><input type="number" min={0} step="any" value={form.inputPrice} disabled={locked} onChange={e => update('inputPrice', Number(e.target.value))} /></label>
         <label className="field"><span>输出单价</span><input type="number" min={0} step="any" value={form.outputPrice} disabled={locked} onChange={e => update('outputPrice', Number(e.target.value))} /></label>
       </div>
       <p className="hint">每百万 Token 的美元价格。填写后可在任务中查看估算费用，设为 0 表示该项不计费。</p>
       <strong className="settings-section">所有分身共用</strong>
+      <label className="field"><span>观察方式</span>
+        <select aria-label="观察方式" value={form.observationMode} disabled={locked} onChange={e => update('observationMode', e.target.value as Settings['observationMode'])}>
+          <option value="smart">智能节省模式（推荐）</option>
+          <option value="text">纯文字模式</option>
+          <option value="vision">视觉模式</option>
+        </select>
+      </label>
+      <p className="hint mode-hint" aria-live="polite">{{
+        smart: '优先读取网页和应用控件。没有可读内容时在本机截图识字。只有模型明确请求图片时才发送截图。',
+        text: '只读取控件和文字。禁止截屏、OCR 和发送图片。遇到画布或扫描件时，可能需要你接手。',
+        vision: '常规观察默认发送拼贴截图，适合画布、图表等视觉任务。图片可能包含敏感内容，并增加用量。',
+      }[form.observationMode]}</p>
+      <details className="android-settings">
+        <summary>安卓控件读取（可选）</summary>
+        <label className="field"><span>已授权的本机 ADB 地址</span>
+          <input type="text" autoComplete="off" spellCheck={false} disabled={locked} placeholder="127.0.0.1:58526" value={form.androidSerial} onChange={e => update('androidSerial', e.target.value.trim())} />
+        </label>
+        <p className="hint">留空关闭。仅在 WSA 没有可读的 Windows 控件时读取同包名前台应用的文字。请确认地址属于该 WSA 实例。</p>
+      </details>
       <div className="row2">
         <label className="field"><span>每个任务最多轮次</span><input type="number" min={1} max={500} value={form.maxSteps} disabled={locked} onChange={e => update('maxSteps', Number(e.target.value))} /></label>
         <label className="field"><span>请求超时（秒）</span><input type="number" min={10} max={600} value={form.requestTimeout} disabled={locked} onChange={e => update('requestTimeout', Number(e.target.value))} /></label>

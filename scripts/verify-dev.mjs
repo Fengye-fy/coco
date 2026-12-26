@@ -7,11 +7,11 @@ import assert from 'node:assert/strict';
 
 await fs.mkdir(path.join(process.cwd(), 'artifacts'), { recursive: true });
 const directory = await fs.mkdtemp(path.join(process.cwd(), 'artifacts', 'dev-'));
-const server = await createServer({ server: { port: 5173 } });
+const server = await createServer();
 let app;
 try {
   await server.listen();
-  const env = { ...process.env, COCO_DEV_URL: 'http://127.0.0.1:5173', COCO_USER_DATA: directory };
+  const env = { ...process.env, COCO_DEV_URL: 'http://127.0.0.1:' + server.httpServer.address().port, COCO_USER_DATA: directory };
   delete env.ELECTRON_RUN_AS_NODE;
   app = await electron.launch({ executablePath: electronPath, args: ['.'], env });
   const page = await app.firstWindow();
